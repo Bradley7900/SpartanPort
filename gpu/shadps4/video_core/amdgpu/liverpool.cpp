@@ -789,7 +789,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
-            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum, &pipe_dirty);
+            // Only stage B (PostDraw) reads pipe_dirty; without a draw pipe nobody does.
+            ApplyGraphicsRegisterPacket(regs, header, gfx_reg_checksum,
+                                        rasterizer && rasterizer->HasDrawPipe() ? &pipe_dirty
+                                                                                : nullptr);
             // DmaData to 0x3022C does nothing here (skipped below): no need to wait.
             if (rasterizer && !PipelinedOpcode(opcode) &&
                 !(opcode == PM4ItOpcode::DmaData &&

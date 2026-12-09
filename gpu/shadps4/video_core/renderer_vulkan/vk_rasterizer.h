@@ -218,6 +218,10 @@ private:
                     bool is_indexed, u32 index_offset);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
+    /// Fixed at construction (needs 8+ hardware threads).
+    bool HasDrawPipe() const {
+        return draw_pipe != nullptr;
+    }
     bool OnStageA() const;
     /// Arguments of an indirect draw: `args` holds `max_count` commands `stride` apart.
     struct IndirectDraw {

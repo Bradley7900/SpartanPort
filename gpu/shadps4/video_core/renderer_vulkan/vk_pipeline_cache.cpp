@@ -747,7 +747,8 @@ const GraphicsPipeline* PipelineCache::TryPreparedPipeline(const PreparedDraw& p
             return nullptr;
         }
     }
-    const auto it = graphics_pipelines.find(prepared.key);
+    // The worker hashed the ~400 B key already; same std::hash the map uses.
+    const auto it = graphics_pipelines.find(prepared.key, prepared.key_hash);
     // spartanport: prepared draws must skip refused pipelines on every lookup.
     if (it == graphics_pipelines.end() || !it->second || !it->second->IsValid()) {
         return nullptr;
