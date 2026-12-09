@@ -652,4 +652,13 @@
             <Line Type="bytes" Address="0x005a5c4e" Value="02" Pattern="4f 89 7c ee 10 49 ff c5 49 83 fd 05 0f 85" At="11"/>
         </PatchList>
     </Metadata>
+    <Metadata Title="SpartanPort" Name="Test - Game workers sleep instead of spinning" Note="TEST for 4-thread CPUs. When a game job thread finds the job lock taken, it sleeps a moment instead of spinning, so the thread holding the lock gets the CPU. If the game stutters more or loads slower, turn it off." Author="sour test" PatchVer="0.1" AppVer="01.02" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x005a5902" Value="31c0b901000000f0480fb10dce4d3101740c31ffe8b5481400ebe50f1f00" Pattern="00 31 d2 e8 3e 4a 14 00 b9 01 00 00 00 66 0f 1f 84 00 00 00 00 00 31 c0 f0 48 0f b1 0d c5 4d 31 01 48 85 c0 75 f0" At="8"/>
+            <Line Type="bytes" Address="0x005a59c2" Value="31ffe8074814000f1f8000000000" Pattern="0d 32 01 e8 ee 44 14 00 66 66 66 66 66 2e 0f 1f 84 00 00 00 00 00" At="8"/>
+            <Line Type="bytes" Address="0x005a59e3" Value="75dd" Pattern="0d 00 4d 31 01 48 85 c0 75 eb c7 03 00 00 00 00 49 c7 45 18" At="8"/>
+            <Line Type="bytes" Address="0x005a5d68" Value="31ffe86144140090" Pattern="09 32 01 e8 48 41 14 00 0f 1f 84 00 00 00 00 00 b9 01 00 00" At="8"/>
+            <Line Type="bytes" Address="0x005a5d83" Value="75e3" Pattern="0d 60 49 31 01 48 85 c0 75 eb 48 8b 05 8c 49 31 01 48 85 c0" At="8"/>
+        </PatchList>
+    </Metadata>
 </Patch>
