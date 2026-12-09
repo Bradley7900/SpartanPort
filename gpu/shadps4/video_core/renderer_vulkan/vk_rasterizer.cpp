@@ -1110,6 +1110,31 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
         return;
     }
     DrawRecord(pipeline, used_prepared, is_indexed, index_offset);
+    MaybeSplitSubmit();
+}
+
+// spartanport test (SPARTAN_SPLIT_SUBMIT=<draws>): the guest ends a submission ~2 times a frame, so
+// the GPU starts on a batch only once all of it is recorded and idles meanwhile ("between
+// submissions" 4-7 ms/frame on a 4-thread CPU). Submitting every N draws lets the GPU start
+// earlier. Each split waits for the Vulkan recording thread and host copies (SubmitExecution).
+// Off by default; never with the draw pipe (its recording thread owns the command buffer).
+void Rasterizer::MaybeSplitSubmit() {
+    static const u32 split = [] {
+        const char* env = std::getenv("SPARTAN_SPLIT_SUBMIT");
+        const u32 n = env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+        if (n) {
+            std::printf("GPU: split submit every %u draws (SPARTAN_SPLIT_SUBMIT)\n", n);
+        }
+        return n;
+    }();
+    if (!split || draw_pipe) {
+        return;
+    }
+    if (++draws_since_submit >= split) {
+        draws_since_submit = 0;
+        SubmitInfo info{};
+        scheduler.Flush(info);
+    }
 }
 
 void Rasterizer::DiagPassBoundary(bool force) {

@@ -9,7 +9,9 @@
 #include <time.h>
 #include "spartanport_copy.h"
 #include "spartanport_toggles.h"
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
@@ -30,6 +32,10 @@
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace AmdGpu {
+
+namespace {
+void SyncNoteSubmitDone();
+} // namespace
 
 static const char* dcb_task_name{"DCB_TASK"};
 static const char* ccb_task_name{"CCB_TASK"};
@@ -192,6 +198,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         if (submit_done) {
+            SyncNoteSubmitDone();
             VideoCore::EndCapture();
             if (rasterizer) {
                 rasterizer->OnSubmit();
@@ -676,6 +683,89 @@ struct DcbStats {
 };
 DcbStats g_dcb_stats;
 int g_dcb_depth;
+
+// spartanport: guest GPU sync counter (graphics queue only, GpuComm thread). Answers "does GpuComm
+// park on the game's own WAIT_REG_MEM?" - GoW3 starts each submitted chunk with a wait on its
+// end-of-frame EOP label (eboot 0x5a2c50). SPARTAN_SYNC_STATS=0 turns it off.
+struct SyncStats {
+    u64 eop = 0, eos = 0, write_data = 0, submit_done = 0;
+    u64 wrm = 0, wrm_vo = 0, wrm_pending = 0, wrm_met = 0, wrm_unmet = 0;
+    u64 wrm_wait_ns = 0, wrm_max_ns = 0;
+    struct Addr {
+        VAddr addr = 0;
+        u64 count = 0, ns = 0;
+    };
+    Addr top[4]{};
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+SyncStats g_sync_stats;
+
+bool SyncStatsOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("SPARTAN_SYNC_STATS");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
+void SyncNoteUnmet(VAddr addr, u64 ns) {
+    auto& st = g_sync_stats;
+    ++st.wrm_unmet;
+    st.wrm_wait_ns += ns;
+    st.wrm_max_ns = std::max(st.wrm_max_ns, ns);
+    SyncStats::Addr* slot = nullptr;
+    for (auto& a : st.top) {
+        if (a.count && a.addr == addr) {
+            slot = &a;
+            break;
+        }
+    }
+    if (!slot) {
+        // Replace the slot with the least total wait.
+        slot = &st.top[0];
+        for (auto& a : st.top) {
+            if (a.ns < slot->ns) {
+                slot = &a;
+            }
+        }
+        *slot = {addr, 0, 0};
+    }
+    ++slot->count;
+    slot->ns += ns;
+}
+
+void SyncStatsTick() {
+    auto& st = g_sync_stats;
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - st.window).count();
+    if (seconds < 5.0) {
+        return;
+    }
+    const double frames = st.submit_done ? double(st.submit_done) : 1.0;
+    std::printf("Guest sync: %.0f submit_done/s | per submit_done: EOP %.1f EOS %.1f WriteData %.1f "
+                "WaitRegMem %.1f (vo %.1f, pending-fence %.1f, met %.1f, UNMET %.1f) | unmet wait "
+                "%.2f ms/s, %.3f ms per submit_done, max %.2f ms\n",
+                st.submit_done / seconds, st.eop / frames, st.eos / frames,
+                st.write_data / frames, st.wrm / frames, st.wrm_vo / frames,
+                st.wrm_pending / frames, st.wrm_met / frames, st.wrm_unmet / frames,
+                st.wrm_wait_ns / 1e6 / seconds, st.wrm_wait_ns / 1e6 / frames,
+                st.wrm_max_ns / 1e6);
+    for (const auto& a : st.top) {
+        if (a.count) {
+            std::printf("  unmet wait on %#llx: %.0f/s, %.2f ms/s\n",
+                        static_cast<unsigned long long>(a.addr), a.count / seconds,
+                        a.ns / 1e6 / seconds);
+        }
+    }
+    st = SyncStats{};
+    st.window = now;
+}
+
+void SyncNoteSubmitDone() {
+    if (SyncStatsOn()) {
+        ++g_sync_stats.submit_done;
+    }
+}
 
 bool IsDrawOpcode(PM4ItOpcode op) {
     switch (op) {
@@ -1201,6 +1291,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWriteEos: {
                 const auto* event_eos = reinterpret_cast<const PM4CmdEventWriteEos*>(header);
+                g_sync_stats.eos += SyncStatsOn();
                 if (rasterizer &&
                     rasterizer->RunInOrder(&RunEventWriteEos, event_eos, sizeof(*event_eos))) {
                     NotePendingFences(*event_eos);
@@ -1209,6 +1300,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWriteEop: {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                g_sync_stats.eop += SyncStatsOn();
                 if (rasterizer) {
                     if (rasterizer->RunInOrder(&RunEventWriteEop, event_eop, sizeof(*event_eop))) {
                         NotePendingFences(*event_eop);
@@ -1236,6 +1328,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const auto* write_data = reinterpret_cast<const PM4CmdWriteData*>(header);
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 ASSERT(!write_data->wr_one_addr.Value());
+                g_sync_stats.write_data += SyncStatsOn();
                 if (rasterizer) {
                     // In order with the draws (on the draw recording thread when in use).
                     SpartanWriteLog::NoteIntent(write_data->Address<u64>(), write_data->data,
@@ -1296,8 +1389,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 // there are no other submits to yield to we can sleep the thread
                 // instead and allow other tasks to run.
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
+                const bool sync_stats = SyncStatsOn();
+                if (sync_stats) {
+                    ++g_sync_stats.wrm;
+                    SyncStatsTick();
+                }
                 if (vo_port->IsVoLabel(wait_addr) &&
                     num_submits == mapped_queues[GfxQueueId].submits.size()) {
+                    if (sync_stats) {
+                        ++g_sync_stats.wrm_vo;
+                    }
                     if (rasterizer) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                     }
@@ -1311,16 +1412,33 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                !SpartanToggle::Disabled(SpartanToggle::PendingFenceWaits) &&
                                PendingFenceValue(wait_reg_mem->Address<VAddr>(), value) &&
                                wait_reg_mem->TestValue(value)) {
+                    if (sync_stats) {
+                        ++g_sync_stats.wrm_pending;
+                    }
                     break;
                 }
                 // Else the value may come from a fence that thread has yet to write: let it
                 // catch up before yielding to other queues.
+                if (wait_reg_mem->Test(regs.reg_array)) {
+                    if (sync_stats) {
+                        ++g_sync_stats.wrm_met;
+                    }
+                    break;
+                }
+                const auto wait_start = std::chrono::steady_clock::now();
                 while (!wait_reg_mem->Test(regs.reg_array)) {
                     if (rasterizer && !rasterizer->DrawPipeIdle()) {
                         rasterizer->DrainDrawPipe(static_cast<u32>(opcode));
                         continue;
                     }
                     YIELD_GFX();
+                }
+                if (sync_stats) {
+                    // Includes time other queues ran while this one yielded: an upper bound.
+                    SyncNoteUnmet(wait_reg_mem->Address<VAddr>(),
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - wait_start)
+                                      .count());
                 }
                 break;
             }

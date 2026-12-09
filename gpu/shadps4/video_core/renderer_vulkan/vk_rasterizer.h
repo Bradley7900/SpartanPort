@@ -248,6 +248,8 @@ private:
     void CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                              boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out);
     void PrintPipeStats();
+    void MaybeSplitSubmit(); ///< SPARTAN_SPLIT_SUBMIT test: submit every N draws
+    u32 draws_since_submit = 0;
     /// The registers of the draw being recorded: stage B's copy there, else Liverpool's.
     const AmdGpu::Regs& Regs() const;
     AmdGpu::CbDbExtent CbExtent(u32 index) const;
