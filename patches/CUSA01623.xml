@@ -642,4 +642,14 @@
         </PatchList>
         <Target Name="frame_index" Address="0x018ba600" Pattern="8b 05 ?? ?? ?? ?? 89 05 ?? ?? ?? ?? 44 89 35 ?? ?? ?? ?? c6 05 ?? ?? ?? ?? 01" At="15" Ref="1" Tail="0"/>
     </Metadata>
+    <Metadata Title="SpartanPort" Name="Test - Game worker threads 5 to 3" Note="TEST for 4-thread CPUs. The game starts 3 job workers instead of 5. If the game hangs or loads forever, turn it off." Author="sour test" PatchVer="0.1" AppVer="01.02" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x005a5c4e" Value="03" Pattern="4f 89 7c ee 10 49 ff c5 49 83 fd 05 0f 85" At="11"/>
+        </PatchList>
+    </Metadata>
+    <Metadata Title="SpartanPort" Name="Test - Game worker threads 5 to 2" Note="TEST for 4-thread CPUs. The game starts 2 job workers instead of 5. If the game hangs or loads forever, turn it off." Author="sour test" PatchVer="0.1" AppVer="01.02" AppElf="eboot.bin" isEnabled="false">
+        <PatchList>
+            <Line Type="bytes" Address="0x005a5c4e" Value="02" Pattern="4f 89 7c ee 10 49 ff c5 49 83 fd 05 0f 85" At="11"/>
+        </PatchList>
+    </Metadata>
 </Patch>
