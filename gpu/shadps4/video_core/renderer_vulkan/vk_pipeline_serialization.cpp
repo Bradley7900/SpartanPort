@@ -1461,8 +1461,11 @@ void PipelineCache::ReportDiskShaders() {
                                            std::vector<u8>{0});
         disk_store_untrusted = true;
     }
+    if (!disk_shaders) {
+        return;
+    }
     const auto now = std::chrono::steady_clock::now();
-    if (!disk_shaders || now - disk_report < std::chrono::seconds(5)) {
+    if (now - disk_report < std::chrono::seconds(5)) {
         return;
     }
     disk_report = now;

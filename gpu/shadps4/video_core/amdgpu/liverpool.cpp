@@ -500,7 +500,15 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
 // workers both go through this function, and both fold every register-writing packet into a
 // running checksum: equal checksums at a draw mean equal register files.
 u64 Liverpool::HashRegisterPacket(u64 checksum, const u32* words, u32 count) {
-    for (u32 i = 0; i < count; ++i) {
+    // Two dwords per step: half the serial multiply chain on the GPU thread. Both users call
+    // this function, so their checksums stay comparable.
+    u32 i = 0;
+    for (; i + 1 < count; i += 2) {
+        const u64 pair = u64{words[i]} | (u64{words[i + 1]} << 32);
+        checksum = (checksum ^ pair) * 0x9E3779B97F4A7C15ull;
+        checksum ^= checksum >> 29;
+    }
+    if (i < count) {
         checksum = (checksum ^ words[i]) * 0x9E3779B97F4A7C15ull;
         checksum ^= checksum >> 29;
     }

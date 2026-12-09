@@ -303,7 +303,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         NoteHotUse(device_addr, size);
     }
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
-    if (!is_written && size <= STREAM_THRESHOLD && !IsRegionGpuModified(device_addr, size)) {
+    // spartanport test: SPARTAN_STREAM_THRESHOLD (bytes, max 16384) lowers the size under which a
+    // read-only buffer is copied into the stream ring every draw; larger ones take the arena path
+    // (uploaded once, write-protected, re-uploaded only when the guest writes the page).
+    static const u64 stream_threshold = [] {
+        const char* env = std::getenv("SPARTAN_STREAM_THRESHOLD");
+        const u64 value = env ? std::strtoull(env, nullptr, 10) : STREAM_THRESHOLD;
+        return std::min<u64>(value, STREAM_THRESHOLD);
+    }();
+    if (!is_written && size <= stream_threshold && !IsRegionGpuModified(device_addr, size)) {
         if (stats) {
             auto& region = Stats().regions[RegionKey(device_addr)];
             ++region.stream_count;
