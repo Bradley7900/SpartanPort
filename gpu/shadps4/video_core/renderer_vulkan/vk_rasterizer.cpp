@@ -1071,6 +1071,52 @@ bool Rasterizer::MotionBlurSkipped(const GraphicsPipeline& pipeline) {
     return true;
 }
 
+// spartanport test (SPARTAN_SKIP_NULL_DRAWS=1): a draw with no color output (mrt_mask 0), no depth
+// or stencil attachment (test and write both off) and no stage writing a buffer or image changes
+// nothing the game can read. Occlusion results are synthesized in liverpool.cpp (ZpassDone), so a
+// query draw of that shape is not needed either. GoW3 issues such passes ("pass 16384x16384 []
+// depth -" in SPARTAN_GPU_PROFILE), 0.5 ms/frame calm and 3-4 ms/frame in fights on a GCN 1.0 card.
+bool Rasterizer::NullDrawSkipped(const GraphicsPipeline& pipeline) {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SPARTAN_SKIP_NULL_DRAWS");
+        const bool on = env && *env == '1';
+        if (on) {
+            std::printf("GPU: skipping draws with no output (SPARTAN_SKIP_NULL_DRAWS)
+");
+        }
+        return on;
+    }();
+    if (!enabled || pipeline.GetGraphicsKey().mrt_mask != 0 ||
+        GetEffectiveDepthStencilState(Regs()).needs_attachment) {
+        return false;
+    }
+    for (const auto* stage : pipeline.GetStages()) {
+        if (!stage) {
+            continue;
+        }
+        for (const auto& buffer : stage->buffers) {
+            if (buffer.is_written) {
+                return false;
+            }
+        }
+        for (const auto& image : stage->images) {
+            if (image.is_written || image.is_atomic) {
+                return false;
+            }
+        }
+    }
+    static std::atomic<u64> skipped{0};
+    const u64 n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (std::has_single_bit(n)) {
+        std::printf("GPU: no-output draws skipped: %llu (vs %016llx)
+",
+                    static_cast<unsigned long long>(n),
+                    static_cast<unsigned long long>(
+                        pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash));
+    }
+    return true;
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
     SpartanStats::draws.fetch_add(1, std::memory_order_relaxed);
@@ -1103,6 +1149,9 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
     }
     // spartanport: the game's motion blur is switched off in the settings.
     if (MotionBlurSkipped(*pipeline)) {
+        return;
+    }
+    if (NullDrawSkipped(*pipeline)) {
         return;
     }
     if (pipelined && FilterDrawPasses()) {

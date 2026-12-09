@@ -217,6 +217,7 @@ private:
     bool FilterDrawPasses() const;
     /// True for a draw of the game's motion blur while the motion blur setting is off.
     bool MotionBlurSkipped(const GraphicsPipeline& pipeline);
+    bool NullDrawSkipped(const GraphicsPipeline& pipeline); ///< SPARTAN_SKIP_NULL_DRAWS test
     /// Everything of a direct draw after the pipeline selection (GPU thread or stage B).
     void DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                     bool is_indexed, u32 index_offset);
