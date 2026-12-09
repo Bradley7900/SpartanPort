@@ -78,6 +78,7 @@ public:
 
     void WaitAll() {
         // The waiting thread helps instead of only spinning.
+        unsigned spins = 0;
         while (true) {
             Task task;
             {
@@ -94,7 +95,7 @@ public:
                 RunAsync(task);
             } else {
                 yields.fetch_add(1, std::memory_order_relaxed);
-                std::this_thread::yield();
+                Backoff(spins);
             }
         }
     }
@@ -111,9 +112,10 @@ public:
         cv.notify_all();
         Work(*job);
         // Workers only call the task for indices below count, all done before this returns.
+        unsigned spins = 0;
         while (job->done.load(std::memory_order_acquire) < count) {
             yields.fetch_add(1, std::memory_order_relaxed);
-            std::this_thread::yield();
+            Backoff(spins);
         }
         std::scoped_lock lk{mutex};
         if (current == job) {

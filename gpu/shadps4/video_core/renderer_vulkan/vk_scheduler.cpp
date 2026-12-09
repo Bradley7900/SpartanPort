@@ -243,10 +243,11 @@ void Scheduler::WaitDeferredSignals() {
     }
     SpartanStats::WaitTimer timer{SpartanStats::host_copies_wait_ns};
     KickRecording(true);
+    unsigned spins = 0;
     while (deferred_signals_done->load(std::memory_order_acquire) < issued) {
         // Helps the copy threads the signals wait for.
         SpartanCopy::WaitAsync();
-        std::this_thread::yield();
+        SpartanCopy::Backoff(spins);
     }
 }
 
@@ -255,8 +256,9 @@ void Scheduler::WaitHostCopies() {
         SpartanStats::WaitTimer timer{SpartanStats::host_copies_wait_ns};
         SpartanStats::host_copy_waits.fetch_add(1, std::memory_order_relaxed);
         KickRecording(true);
+        unsigned spins = 0;
         while (host_copies_done.load(std::memory_order_acquire) < host_copies_issued) {
-            std::this_thread::yield();
+            SpartanCopy::Backoff(spins);
         }
     }
     SpartanStats::WaitTimer timer{SpartanStats::copy_threads_wait_ns};

@@ -2,7 +2,10 @@
 // and buffers per frame; copied on one thread that is tens of milliseconds (stutter).
 #pragma once
 #include <cstddef>
+#include <chrono>
+#include <cstdlib>
 #include <functional>
+#include <thread>
 
 namespace SpartanCopy {
 
@@ -44,5 +47,21 @@ void AfterCopies(std::function<void()> callback);
 
 /// Times a thread yielded while waiting for copies (diagnostics, #209).
 unsigned long long Yields();
+
+/// spartanport test (SPARTAN_WAIT_SLEEP=<microseconds>, 0 = off, the default): a wait loop that
+/// only polls a counter sleeps that long per round after 64 yields, instead of yielding forever
+/// and keeping a core busy. The loop still re-checks its condition every round, so a sleep can
+/// only make a wait end later, never miss its wakeup.
+inline void Backoff(unsigned& spins) {
+    static const unsigned sleep_us = [] {
+        const char* env = std::getenv("SPARTAN_WAIT_SLEEP");
+        return env ? static_cast<unsigned>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    if (sleep_us && ++spins > 64) {
+        std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+    } else {
+        std::this_thread::yield();
+    }
+}
 
 } // namespace SpartanCopy
