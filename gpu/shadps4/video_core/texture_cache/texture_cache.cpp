@@ -1530,7 +1530,7 @@ void TextureCache::RefreshImage(Image& image) {
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
-                                     const bool is_depth, float extra_lod_bias) {
+                                     const bool is_depth, float extra_lod_bias, bool memoize) {
     // spartanport: Options > Graphics > Texture Quality reads filtered, mipmapped textures some
     // mip levels smaller (the anisotropy override's filter: not point lookups, unmipmapped render
     // targets or depth compares). Part of the key below, so a change makes new samplers: live.
@@ -1546,6 +1546,17 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(std::bit_cast<u32>(extra_lod_bias)));
+    SamplerMemo* memo = nullptr;
+    if (memoize) {
+        if (sampler_memo_tick != gc_tick) {
+            sampler_memo = {};
+            sampler_memo_tick = gc_tick;
+        }
+        memo = &sampler_memo[hash & (sampler_memo.size() - 1)];
+        if (memo->handle && memo->hash == hash) {
+            return memo->handle;
+        }
+    }
 
     std::scoped_lock lock{samplers_mutex};
     const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
@@ -1555,7 +1566,9 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
     }
-
+    if (memo) {
+        *memo = {hash, it->second.Handle()};
+    }
     return it->second.Handle();
 }
 

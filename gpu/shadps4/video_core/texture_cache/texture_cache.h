@@ -237,7 +237,8 @@ public:
     /// extra_lod_bias: spartanport, added to the S#'s bias (reduced scene rendering).
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base,
-                                         bool is_depth, float extra_lod_bias = 0.0f);
+                                         bool is_depth, float extra_lod_bias = 0.0f,
+                                         bool memoize = false);
 
     /// Retrieves the image with the specified id.
     Image* TryGetImage(ImageId id, u64 uid) {
@@ -467,6 +468,17 @@ private:
     u64 pressure_gc_samplers = 0;
     u64 critical_gc_samplers = 0;
     u64 gc_tick = 0;
+    /// spartanport: GetSampler(memoize) skips the mutex, map lookup and LRU touch for a sampler
+    /// already looked up in this gc_tick. Only for the thread that also runs the garbage
+    /// collector (the GPU thread without a draw pipe): the memo is emptied when gc_tick moves,
+    /// and a sampler looked up in this tick was touched in it, so the collector (which frees
+    /// only samplers last touched before the current tick) cannot have freed a memoized one.
+    struct SamplerMemo {
+        u64 hash;
+        vk::Sampler handle;
+    };
+    std::array<SamplerMemo, 64> sampler_memo{};
+    u64 sampler_memo_tick = ~0ull;
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     const bool readback_linear_images;
