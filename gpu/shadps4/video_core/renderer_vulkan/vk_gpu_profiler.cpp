@@ -62,13 +62,11 @@ void PrintThreadCpu() {
     closedir(dir);
     last_ticks.swap(ticks_now);
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pct > b.pct; });
-    std::printf("Thread CPU: %.0f%% of one core in total over %.1f s, %zu threads
-", total, secs,
+    std::printf("Thread CPU: %.0f%% of one core in total over %.1f s, %zu threads\n", total, secs,
                 rows.size());
     for (size_t i = 0; i < rows.size() && i < 12; ++i) {
         if (rows[i].pct < 1.0) break;
-        std::printf("  %5.1f%% core  %-16s tid %d
-", rows[i].pct, rows[i].name.c_str(), rows[i].tid);
+        std::printf("  %5.1f%% core  %-16s tid %d\n", rows[i].pct, rows[i].name.c_str(), rows[i].tid);
     }
 }
 #else
