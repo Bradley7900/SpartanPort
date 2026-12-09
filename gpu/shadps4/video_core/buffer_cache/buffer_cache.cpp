@@ -308,7 +308,8 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // (uploaded once, write-protected, re-uploaded only when the guest writes the page).
     static const u64 stream_threshold = [] {
         const char* env = std::getenv("SPARTAN_STREAM_THRESHOLD");
-        const u64 value = env ? std::strtoull(env, nullptr, 10) : STREAM_THRESHOLD;
+        // Default 4096 since prof-test5: Aloa test4 runs 4-7 (VkR 57% -> 30%, us/draw 11.2 -> 8.4).
+        const u64 value = env ? std::strtoull(env, nullptr, 10) : u64{4096};
         return std::min<u64>(value, STREAM_THRESHOLD);
     }();
     if (!is_written && size <= stream_threshold && !IsRegionGpuModified(device_addr, size)) {
