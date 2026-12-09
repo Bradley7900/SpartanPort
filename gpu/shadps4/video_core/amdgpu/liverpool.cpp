@@ -141,6 +141,19 @@ void Liverpool::Process(std::stop_token stoken) {
         VideoCore::StartCapture();
 
         curr_qid = -1;
+        // spartanport: a task that returns unfinished is waiting (WaitRegMem, semaphores, CE
+        // counters) on memory another thread writes. Resuming it in a tight loop kept a core busy
+        // that the writing guest thread may need (4 hardware threads): after many unfinished
+        // resumes in a row the loop yields (SPARTAN_WAIT_SLEEP: sleeps). The task still runs
+        // every round, so a wait that is met still ends.
+        // Test switch SPARTAN_TASK_BACKOFF=1 (off by default: tasks also return unfinished at
+        // CE/DE handoffs, so this could slow normal play).
+        static const bool task_backoff = [] {
+            const char* env = std::getenv("SPARTAN_TASK_BACKOFF");
+            return env && env[0] == '1';
+        }();
+        u32 unfinished = 0;
+        unsigned backoff_spins = 0;
 
         while (num_submits || num_commands) {
             ProcessCommands();
@@ -159,7 +172,13 @@ void Liverpool::Process(std::stop_token stoken) {
             }
             task.resume();
 
-            if (task.done()) {
+            if (!task.done()) {
+                if (task_backoff && ++unfinished > 256) {
+                    SpartanCopy::Backoff(backoff_spins);
+                }
+            } else {
+                unfinished = 0;
+                backoff_spins = 0;
                 task.destroy();
 
                 std::scoped_lock lock{queue.m_access};
@@ -286,9 +305,18 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
         const char* env = std::getenv("SPARTAN_ASYNC_FENCES");
         return env && env[0] == '1';
     }();
+    // spartanport test (SPARTAN_RECORDER_FENCES=1): without a draw pipe (under 8 hardware threads)
+    // the GPU thread itself took the waiting branch below at every end-of-pipe fence. The
+    // recording thread signals the fence after the earlier copies instead; later guest-visible
+    // writes still wait for it (WaitDeferredSignals), as on stage B.
+    static const bool recorder_fences_a = [] {
+        const char* env = std::getenv("SPARTAN_RECORDER_FENCES");
+        return env && env[0] == '1';
+    }();
     if (async_fences && !SpartanToggle::Disabled(SpartanToggle::AsyncFences)) {
         SpartanCopy::AfterCopies([eop] { SignalEop(eop); });
-    } else if (Vulkan::DrawPipe::OnStageB() && !SpartanToggle::Disabled(SpartanToggle::RecorderFences)) {
+    } else if ((Vulkan::DrawPipe::OnStageB() || (recorder_fences_a && !rasterizer.UseDrawPipe())) &&
+               !SpartanToggle::Disabled(SpartanToggle::RecorderFences)) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.
         rasterizer.SignalAfterHostCopies([eop] { SignalEop(eop); });
