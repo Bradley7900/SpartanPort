@@ -108,7 +108,7 @@ inline std::atomic<std::uint64_t> t_resident{0}, t_protect{0}, t_image_create{0}
 /// Diagnostics are collected only with SPARTAN_FRAME_STATS=1.
 inline const bool enabled = [] {
     const char* env = std::getenv("SPARTAN_FRAME_STATS");
-    return env && env[0] == '1';
+    return !(env && env[0] == '0'); // profiling build: on unless =0
 }();
 struct Timer {
     std::atomic<std::uint64_t>& total;

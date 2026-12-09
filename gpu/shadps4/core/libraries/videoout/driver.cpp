@@ -311,7 +311,7 @@ void VideoOutDriver::Flip(const Request& req) {
                                                 : 0);
 
     // spartanport: SPARTAN_FRAME_STATS=1 prints flip rate and frame time spread every 5 seconds.
-    static const bool frame_stats = EmulatorSettingsImpl::Flag("SPARTAN_FRAME_STATS", false);
+    static const bool frame_stats = EmulatorSettingsImpl::Flag("SPARTAN_FRAME_STATS", true);
     if (frame_stats) {
         using Clock = std::chrono::steady_clock;
         static Clock::time_point window_start = Clock::now(), last = window_start;
@@ -338,7 +338,7 @@ void VideoOutDriver::Flip(const Request& req) {
         // spartanport: every frame over 40 ms (SPARTAN_STALL_MS) after the first, at most 10 per 5 s window.
         static const double stall_ms = [] {
             const char* value = std::getenv("SPARTAN_STALL_MS");
-            return value ? std::atof(value) : 40.0;
+            return value ? std::atof(value) : 60.0; // profiling build
         }();
         static bool primed = false;
         static u32 stalls_shown = 0;

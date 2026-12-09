@@ -42,7 +42,7 @@ public:
     static bool Enabled() {
         static const bool enabled = [] {
             const char* value = std::getenv("SPARTAN_PERF_DIAG");
-            return value && value[0] == '1';
+            return !(value && value[0] == '0'); // profiling build: on unless =0
         }();
         return enabled;
     }

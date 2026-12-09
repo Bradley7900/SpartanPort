@@ -70,7 +70,7 @@ for name in libstdc++.so.6 libgcc_s.so.1; do
     install -m755 "$(ldd out/gpu/libspartanportgpu.so | awk -v n="$name" '$1==n{print $3}')" "$appdir/usr/lib/$name"
 done
 # $ORIGIN/gpu is already the probe's RUNPATH; the libraries it needs sit in usr/lib via AppRun.
-find "$appdir/usr/lib" -name '*.so*' -exec strip --strip-unneeded {} + 2>/dev/null || true
+find "$appdir/usr/lib" -name '*.so*' -exec strip --strip-debug {} + 2>/dev/null || true
 
 # The newest glibc symbol in the bundle is the oldest glibc players can have. Built on a rolling
 # distro it follows the host's and the AppImage stops starting on SteamOS, Debian and Fedora (#291):

@@ -7,11 +7,80 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
+#ifdef __linux__
+#include <dirent.h>
+#include <unistd.h>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+#endif
+
+namespace {
+#ifdef __linux__
+// spartanport profiling build: CPU use per thread since the last call, from /proc/self/task.
+// Printed with the GPU profile every 5 s; "% core" = 100 means one core fully busy.
+void PrintThreadCpu() {
+    static std::map<int, unsigned long long> last_ticks;
+    static auto last_time = std::chrono::steady_clock::now();
+    static const double hz = double(sysconf(_SC_CLK_TCK));
+    const auto now = std::chrono::steady_clock::now();
+    const double secs = std::chrono::duration<double>(now - last_time).count();
+    last_time = now;
+    struct Row { double pct; int tid; std::string name; };
+    std::vector<Row> rows;
+    std::map<int, unsigned long long> ticks_now;
+    double total = 0;
+    DIR* dir = opendir("/proc/self/task");
+    if (!dir) return;
+    while (const dirent* e = readdir(dir)) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        const int tid = std::atoi(e->d_name);
+        const std::string base = std::string("/proc/self/task/") + e->d_name;
+        std::ifstream stat_file(base + "/stat");
+        std::string line;
+        if (!std::getline(stat_file, line)) continue;
+        const auto close = line.rfind(')');
+        if (close == std::string::npos) continue;
+        // Fields after "(comm)": state is field 3, utime 14, stime 15.
+        const char* p = line.c_str() + close + 2;
+        unsigned long long utime = 0, stime = 0;
+        int field = 3;
+        while (*p && field < 14) { if (*p++ == ' ') ++field; }
+        if (std::sscanf(p, "%llu %llu", &utime, &stime) != 2) continue;
+        const unsigned long long ticks = utime + stime;
+        ticks_now[tid] = ticks;
+        const auto it = last_ticks.find(tid);
+        const unsigned long long before = it == last_ticks.end() ? ticks : it->second;
+        const double pct = secs > 0 ? double(ticks - before) / hz / secs * 100.0 : 0;
+        total += pct;
+        std::ifstream comm_file(base + "/comm");
+        std::string name;
+        std::getline(comm_file, name);
+        rows.push_back({pct, tid, name});
+    }
+    closedir(dir);
+    last_ticks.swap(ticks_now);
+    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pct > b.pct; });
+    std::printf("Thread CPU: %.0f%% of one core in total over %.1f s, %zu threads
+", total, secs,
+                rows.size());
+    for (size_t i = 0; i < rows.size() && i < 12; ++i) {
+        if (rows[i].pct < 1.0) break;
+        std::printf("  %5.1f%% core  %-16s tid %d
+", rows[i].pct, rows[i].name.c_str(), rows[i].tid);
+    }
+}
+#else
+void PrintThreadCpu() {}
+#endif
+} // namespace
+
 namespace Vulkan {
 
 void GpuProfiler::Init(const Instance& instance, Scheduler& scheduler) {
     const char* env = std::getenv("SPARTAN_GPU_PROFILE");
-    if (!env || env[0] != '1' || Get()) {
+    if ((env && env[0] == '0') || Get()) { // profiling build: on unless =0
         return;
     }
     instance_ptr.store(new GpuProfiler(instance, scheduler), std::memory_order_release);
@@ -105,6 +174,7 @@ void GpuProfiler::Print() {
         return;
     }
     window = now;
+    PrintThreadCpu();
     std::vector<std::pair<u64, Total>> sorted(totals.begin(), totals.end());
     std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
     double sum = 0;
