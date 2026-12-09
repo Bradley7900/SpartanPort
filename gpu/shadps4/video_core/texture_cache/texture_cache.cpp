@@ -99,7 +99,7 @@ TextureCache::~TextureCache() {
 bool TextureCache::ReadbackBlocksRead(VAddr address, u64 size) {
     // Stale readbacks only watch writes: reads of a pending page see the previous copy.
     if (!deferred_readbacks || stale_readbacks ||
-        !has_pending_readbacks.load(std::memory_order_acquire)) {
+        !has_pending_readbacks.load(std::memory_order_acquire) || OutsideReadbacks(address, size)) {
         return false;
     }
     std::scoped_lock lock{readback_mutex};
@@ -134,12 +134,21 @@ void TextureCache::RetireReadbacks() {
             }
             runtime.GetStagingPool().FreeDeferred(entry.payload);
         });
+    if (pending_readbacks.Bytes() == 0) {
+        readback_lo.store(~u64{0}, std::memory_order_relaxed);
+        readback_hi.store(0, std::memory_order_relaxed);
+    }
     has_pending_readbacks.store(pending_readbacks.Bytes() != 0, std::memory_order_release);
 }
 
 bool TextureCache::ResolveReadbacks(VAddr address, u64 size, bool assume_locks,
                                     ReadbackSource source) {
     if (!deferred_readbacks || !has_pending_readbacks.load(std::memory_order_acquire)) return false;
+    // spartanport: most callers (every buffer of every draw) are nowhere near a pending copy.
+    // The stale CpuWrite rule also releases copies within 64 KB, so it always takes the lock.
+    if (!(stale_readbacks && source == ReadbackSource::CpuWrite) && OutsideReadbacks(address, size)) {
+        return false;
+    }
     // spartanport: image uploads read, and frees drop, exactly the image's bytes. A copy of a
     // neighboring image that only shares a page is published later over other bytes. Only with
     // stale readbacks: otherwise pending pages are read-protected and the copy threads fault.
@@ -310,6 +319,12 @@ void TextureCache::ProcessDownloadImages() {
                     }
                     pending_readbacks.Push(copy->guest_address, copy->size,
                         scheduler.CurrentTick(), copy->staging);
+                    readback_lo.store(std::min(readback_lo.load(std::memory_order_relaxed),
+                                               copy->guest_address & ~u64{4095}),
+                                      std::memory_order_relaxed);
+                    readback_hi.store(std::max(readback_hi.load(std::memory_order_relaxed),
+                                               Common::AlignUp(copy->guest_address + copy->size, 4096)),
+                                      std::memory_order_relaxed);
                     has_pending_readbacks.store(true, std::memory_order_release);
                     readback_generation.fetch_add(1, std::memory_order_release);
                     ++readbacks_queued;

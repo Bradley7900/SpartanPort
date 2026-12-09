@@ -526,6 +526,13 @@ private:
     ReadbackQueue<Vulkan::StagingBufferRef> pending_readbacks;
     std::mutex readback_mutex;
     std::atomic<bool> has_pending_readbacks{false};
+    /// spartanport: page-aligned [lo, hi) around every pending readback, written under
+    /// readback_mutex and read without it, so a buffer far from all of them skips the lock.
+    std::atomic<u64> readback_lo{~u64{0}}, readback_hi{0};
+    bool OutsideReadbacks(VAddr address, u64 size) const {
+        return address + size <= readback_lo.load(std::memory_order_relaxed) ||
+               address >= readback_hi.load(std::memory_order_relaxed);
+    }
     std::atomic<u64> readback_generation{0};
     u64 readbacks_queued = 0, readbacks_completed = 0, readbacks_waited = 0;
     u64 readbacks_canceled = 0, readbacks_peak_bytes = 0;
