@@ -182,13 +182,16 @@ VideoCore::ImageId Rasterizer::FindTargetMemoized(VideoCore::TextureCache::Image
                                                   LastTarget& last, auto&& make_desc,
                                                   const Parts&... parts) {
     static_assert((sizeof(Parts) + ...) <= 256, "target memo key too large");
-    std::array<u8, 256> key{};
+    // Not zero-filled (256 B per target per draw): only the bytes up to the next multiple of 8,
+    // which the hash below reads past key_size, are cleared.
+    std::array<u8, 256> key;
     u32 key_size = 0;
     const auto append = [&](const auto& part) {
         std::memcpy(key.data() + key_size, &part, sizeof(part));
         key_size += sizeof(part);
     };
     (append(parts), ...);
+    std::memset(key.data() + key_size, 0, ((key_size + 7) & ~7u) - key_size);
     const u64 generation = texture_cache.RegistryGeneration();
     const bool memo_enabled = !SpartanToggle::Disabled(SpartanToggle::TextureBindingMemo);
     if (memo_enabled && last.generation == generation && last.key_size == key_size &&
