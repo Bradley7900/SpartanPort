@@ -2991,6 +2991,16 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
                                                             entry.range.extent.levels)
                          : image.scene_proxy && proxies_on) ||
             (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))) {
+            if (SpartanStats::enabled) {
+                const int why = image.backing != entry.backing        ? 0
+                                : image.binding.needs_rebind          ? 1
+                                : image.binding.is_target             ? 2
+                                : !texture_cache.IsUpToDate(entry.id) ? 3
+                                : (upscaler->Enabled() && upscaler->RedirectsSampled(entry.id))
+                                    ? 5
+                                    : 4;
+                ++texture_check_why[why];
+            }
             ++texture_set_why[2];
             ++texture_set_misses;
             set.generation = ~0ull;
@@ -3046,6 +3056,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     "other %llu\n",
                     (unsigned long long)texture_set_why[0], (unsigned long long)texture_set_why[1],
                     (unsigned long long)texture_set_why[2], (unsigned long long)texture_set_why[3]);
+        std::printf("  image check misses: backing %llu, rebind %llu, target %llu, stale %llu, "
+                    "proxy %llu, upscaler %llu\n",
+                    (unsigned long long)texture_check_why[0], (unsigned long long)texture_check_why[1],
+                    (unsigned long long)texture_check_why[2], (unsigned long long)texture_check_why[3],
+                    (unsigned long long)texture_check_why[4], (unsigned long long)texture_check_why[5]);
+        texture_check_why = {};
         std::printf("  scene proxies sampled directly: %llu bindings\n",
                     static_cast<unsigned long long>(proxy_samples));
         proxy_samples = 0;
