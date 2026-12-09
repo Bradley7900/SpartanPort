@@ -287,6 +287,7 @@ private:
     };
     std::array<TextureSet, 32768> texture_sets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
+    std::array<u64, 4> texture_stale_why{}; ///< stale split (TextureCache::StaleReason)
     std::array<u64, 6> texture_check_why{}; ///< image check: backing, rebind, target, stale, proxy, upscaler
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.

@@ -167,6 +167,22 @@ public:
     /// Retrieves the depth target with specified properties
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
+    /// spartanport (stats): which IsUpToDate condition fails: 0 dirty/unregistered/aliased,
+    /// 1 pending backing writes (any image), 2 tracked range differs, 3 only not touched in this
+    /// GC period (gc_tick moves at every guest submit_done).
+    [[nodiscard]] int StaleReason(ImageId image_id) const {
+        const Image& image = slot_images[image_id];
+        const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
+                              .load(std::memory_order_acquire);
+        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
+        constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
+        constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
+        if ((flags & (Dirty | Registered | Aliased)) != Registered) return 0;
+        if (has_backing_writes.load(std::memory_order_acquire)) return 1;
+        if (image.track_addr != image.guest_begin || image.track_addr_end != image.guest_end) return 2;
+        return 3;
+    }
+
     /// spartanport: whether UpdateImage has nothing to do for this image (its fast path).
     [[nodiscard]] bool IsUpToDate(ImageId image_id) const {
         const Image& image = slot_images[image_id];
