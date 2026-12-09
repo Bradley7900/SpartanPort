@@ -315,7 +315,7 @@ void RunEventWriteEop(Vulkan::Rasterizer& rasterizer, const u8* data) {
     }();
     if (async_fences && !SpartanToggle::Disabled(SpartanToggle::AsyncFences)) {
         SpartanCopy::AfterCopies([eop] { SignalEop(eop); });
-    } else if ((Vulkan::DrawPipe::OnStageB() || (recorder_fences_a && !rasterizer.UseDrawPipe())) &&
+    } else if ((Vulkan::DrawPipe::OnStageB() || (recorder_fences_a && !rasterizer.HasDrawPipe())) &&
                !SpartanToggle::Disabled(SpartanToggle::RecorderFences)) {
         // The draw recording thread does not wait: the Vulkan recording thread signals the
         // fence after the copies queued before it.

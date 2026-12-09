@@ -137,6 +137,10 @@ public:
     bool OnWriteFault(VAddr addr, bool assume_locks);
     bool ReadMemory(VAddr addr, u64 size, bool assume_locks = false);
     void ProcessDownloadImages();
+    /// Fixed at construction (needs 8+ hardware threads, or SPARTAN_DRAW_PIPE=1).
+    bool HasDrawPipe() const {
+        return draw_pipe != nullptr;
+    }
     bool IsMapped(VAddr addr, u64 size);
     void MapMemory(VAddr addr, u64 size);
     void RegisterMemory(VAddr addr, u64 size);
@@ -218,10 +222,6 @@ private:
                     bool is_indexed, u32 index_offset);
     static bool DrawPipeWanted();
     bool UseDrawPipe() const;
-    /// Fixed at construction (needs 8+ hardware threads).
-    bool HasDrawPipe() const {
-        return draw_pipe != nullptr;
-    }
     bool OnStageA() const;
     /// Arguments of an indirect draw: `args` holds `max_count` commands `stride` apart.
     struct IndirectDraw {
