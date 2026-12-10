@@ -2000,11 +2000,14 @@ void TextureCache::TouchImage(const Image& image) {
     lru_cache.Touch(image.lru_id, gc_tick);
 }
 
-void TextureCache::DeleteImage(ImageId image_id) {
+void TextureCache::DeleteImage(ImageId image_id, bool cancel_readbacks) {
     Image& image = slot_images[image_id];
     // spartanport: only this image's bytes. FreeImage resolved its own copies; with ExactReadbackWaits,
     // copies of neighbors that only share a page are still pending and must reach RAM.
-    CancelReadbacks(image.info.guest_address, image.info.guest_size, true);
+    // Without the wait (FreeWaitsForReadbacks) they stay pending and publish when the GPU is done.
+    if (cancel_readbacks) {
+        CancelReadbacks(image.info.guest_address, image.info.guest_size, true);
+    }
     ASSERT_MSG(!image.IsTracked(), "Image was not untracked");
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered), "Image was not unregistered");
 

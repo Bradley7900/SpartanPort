@@ -510,18 +510,38 @@ private:
     std::array<u64, 6> update_stats{};
 
     /// Removes the image and any views/surface metas that reference it.
-    void DeleteImage(ImageId image_id);
+    void DeleteImage(ImageId image_id, bool cancel_readbacks = true);
 
     /// Touch the image in the LRU cache.
     void TouchImage(const Image& image);
 
     void FreeImage(ImageId image_id) {
         const auto& image = slot_images[image_id];
-        ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
-                         ReadbackSource::ImageFree);
+        // spartanport: a pending readback copy of this image need not be waited for: the
+        // VkImage is destroyed through DeferOperation (after the copy's tick) and the pending
+        // entry owns its staging buffer, so the copy still reaches RAM when the GPU is done,
+        // in tick order, with its pages still watched. The wait was the GoW3 stutter
+        // (36 waits, ~19 ms each per run). UnmapMemory cancels its range before freeing.
+        // SPARTAN_FREE_WAIT=1: the old wait-then-cancel.
+        const bool wait = FreeWaitsForReadbacks();
+        if (wait) {
+            ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
+                             ReadbackSource::ImageFree);
+        }
         UntrackImage(image_id);
         UnregisterImage(image_id);
-        DeleteImage(image_id);
+        DeleteImage(image_id, wait);
+    }
+
+    static bool FreeWaitsForReadbacks() {
+        static const bool wait = [] {
+            const char* env = std::getenv("SPARTAN_FREE_WAIT");
+            const bool v = env && env[0] == '1';
+            std::printf("GPU: freeing an image %s for its pending readbacks (SPARTAN_FREE_WAIT)\n",
+                        v ? "waits" : "does not wait");
+            return v;
+        }();
+        return wait;
     }
 
     void GarbageCollectImages();
