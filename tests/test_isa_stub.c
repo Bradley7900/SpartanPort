@@ -413,6 +413,145 @@ static void test_table_load_rejects(const char *path) {
     expect_rejected(fixture, size, RECORD0 + R_MODE, ISA_MODE_INT3);       /* 5-byte int3 */
 }
 
+/* ---- inline (fast) stubs against the real instruction ----
+ * isa_test_run loads all 15 registers (not rsp) from in[], calls fn and stores them plus rflags to
+ * out[0..15], out[16]. The native form of each instruction and its patched copy run on the same
+ * inputs; every register and the defined flags must agree. */
+void ABI isa_test_run(const uint64_t *in, uint64_t *out, void *fn);
+__asm__(".text\n.globl isa_test_run\nisa_test_run:\n"
+        "push %rbx\npush %rbp\npush %r12\npush %r13\npush %r14\npush %r15\n"
+        "push %rsi\npush %rdx\n"
+        "mov %rdi, %rax\n"
+        "mov 8(%rax), %rcx\nmov 16(%rax), %rdx\nmov 24(%rax), %rbx\nmov 40(%rax), %rbp\n"
+        "mov 48(%rax), %rsi\nmov 56(%rax), %rdi\nmov 64(%rax), %r8\nmov 72(%rax), %r9\n"
+        "mov 80(%rax), %r10\nmov 88(%rax), %r11\nmov 96(%rax), %r12\nmov 104(%rax), %r13\n"
+        "mov 112(%rax), %r14\nmov 120(%rax), %r15\nmov (%rax), %rax\n"
+        "lea -256(%rsp), %rsp\ncall *256(%rsp)\nlea 256(%rsp), %rsp\n"
+        "pushfq\npush %rax\n"
+        "mov 24(%rsp), %rax\n"
+        "mov %rcx, 8(%rax)\nmov %rdx, 16(%rax)\nmov %rbx, 24(%rax)\nmov %rbp, 40(%rax)\n"
+        "mov %rsi, 48(%rax)\nmov %rdi, 56(%rax)\nmov %r8, 64(%rax)\nmov %r9, 72(%rax)\n"
+        "mov %r10, 80(%rax)\nmov %r11, 88(%rax)\nmov %r12, 96(%rax)\nmov %r13, 104(%rax)\n"
+        "mov %r14, 112(%rax)\nmov %r15, 120(%rax)\n"
+        "pop %rcx\nmov %rcx, (%rax)\npop %rcx\nmov %rcx, 128(%rax)\n"
+        "add $16, %rsp\n"
+        "pop %r15\npop %r14\npop %r13\npop %r12\npop %rbp\npop %rbx\nret\n");
+
+/* VEX.LZ.0F38 op with modrm.reg = reg_field, vvvv = v, rm = rm; 5 bytes. */
+static size_t vex_bytes(uint8_t *b, int w64, uint8_t op, int reg_field, int v, int rm) {
+    b[0] = 0xc4;
+    b[1] = (uint8_t)((reg_field & 8 ? 0 : 0x80) | 0x40 | (rm & 8 ? 0 : 0x20) | 0x02);
+    b[2] = (uint8_t)((w64 ? 0x80 : 0) | (~v & 15) << 3);
+    b[3] = op;
+    b[4] = (uint8_t)(0xc0 | (reg_field & 7) << 3 | (rm & 7));
+    return 5;
+}
+
+/* The instruction bytes for a register-form site; 5 bytes each (lzcnt/tzcnt carry a REX). */
+static size_t encode_site(uint8_t *b, uint8_t kind, int w64, int dst, int a, int c) {
+    switch (kind) {
+    case ISA_ANDN: return vex_bytes(b, w64, 0xf2, dst, a, c);
+    case ISA_BEXTR: return vex_bytes(b, w64, 0xf7, dst, c, a);
+    case ISA_BLSR: return vex_bytes(b, w64, 0xf3, 1, dst, a);
+    case ISA_BLSMSK: return vex_bytes(b, w64, 0xf3, 2, dst, a);
+    case ISA_BLSI: return vex_bytes(b, w64, 0xf3, 3, dst, a);
+    default:
+        b[0] = 0xf3;
+        b[1] = (uint8_t)(0x40 | (w64 ? 8 : 0) | (dst & 8 ? 4 : 0) | (a & 8 ? 1 : 0));
+        b[2] = 0x0f;
+        b[3] = kind == ISA_LZCNT ? 0xbd : 0xbc;
+        b[4] = (uint8_t)(0xc0 | (dst & 7) << 3 | (a & 7));
+        return 5;
+    }
+}
+
+static uint64_t rng_state = 0x9e3779b97f4a7c15ull;
+static uint64_t rng(void) {
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 7;
+    rng_state ^= rng_state << 17;
+    return rng_state;
+}
+static uint64_t interesting(void) {
+    switch (rng() % 8) {
+    case 0: return 0;
+    case 1: return 1ull << (rng() % 64);
+    case 2: return ~0ull;
+    case 3: return rng() & 0xffffffffull;
+    case 4: return (rng() % 72) | (rng() % 72) << 8 | rng() << 16;   /* bextr controls, start/len past the width */
+    case 5: return 0x80000000ull;
+    default: return rng();
+    }
+}
+
+static int fast_cases, fast_checked;
+
+static void check_fast_site(uint8_t kind, int w64, int dst, int a, int c) {
+    enum { NATIVE = 0x300, PATCHED = 0x200 };
+    reset_region();
+    uint8_t code[8];
+    size_t n = encode_site(code, kind, w64, dst, a, c);
+    memcpy(image + NATIVE, code, n);
+    image[NATIVE + n] = 0xc3;
+    memcpy(image + PATCHED, code, n);
+    image[PATCHED + n] = 0xc3;
+    IsaSite s;
+    memset(&s, 0, sizeof s);
+    s.offset = PATCHED;
+    s.length = (uint8_t)n;
+    s.kind = kind;
+    s.width = w64 ? 64 : 32;
+    s.mode = ISA_MODE_JMP;
+    s.dst = (uint8_t)dst;
+    s.src1 = (uint8_t)a;
+    s.src2 = kind == ISA_ANDN || kind == ISA_BEXTR ? (uint8_t)c : ISA_NO_REG;
+    s.mem_slot = ISA_MEM_NONE;
+    s.base = s.index = ISA_NO_REG;
+    memcpy(s.original, code, n);
+    assert(isa_site_fast(&s));
+    IsaTable *t = table_of(&s, 1);
+    IsaReport r = isa_rewrite_apply(t, image, stubs, 0xffffffffu);
+    assert(r.rewritten == 1 && r.fast == 1);
+    uint64_t defined = isa_defined_flags(kind);
+    for (int round = 0; round < 64; round++) {
+        uint64_t in[16], want[17], got[17];
+        for (int i = 0; i < 16; i++) in[i] = interesting();
+        isa_test_run(in, want, image + NATIVE);
+        isa_test_run(in, got, image + PATCHED);
+        for (int i = 0; i < 16; i++) {
+            if (i == 4) continue;
+            if (want[i] != got[i]) {
+                fprintf(stderr, "fast %s w%d dst %d a %d c %d: r%d want %llx got %llx (a %llx c %llx)\n",
+                        isa_kind_name(kind), w64 ? 64 : 32, dst, a, c, i, (unsigned long long)want[i],
+                        (unsigned long long)got[i], (unsigned long long)in[a], (unsigned long long)in[c]);
+                abort();
+            }
+        }
+        if ((want[16] ^ got[16]) & defined) {
+            fprintf(stderr, "fast %s w%d dst %d a %d c %d: flags want %llx got %llx (a %llx c %llx)\n",
+                    isa_kind_name(kind), w64 ? 64 : 32, dst, a, c, (unsigned long long)want[16],
+                    (unsigned long long)got[16], (unsigned long long)in[a], (unsigned long long)in[c]);
+            abort();
+        }
+        fast_checked++;
+    }
+    assert(t->hits[0] == 64);
+    fast_cases++;
+}
+
+static void test_fast_stubs(void) {
+    static const uint8_t kinds[] = {ISA_BLSR, ISA_BLSI, ISA_BLSMSK, ISA_ANDN, ISA_BEXTR, ISA_LZCNT, ISA_TZCNT};
+    static const int regs[] = {0, 1, 2, 3, 5, 6, 7, 8, 11, 12, 13, 15};
+    enum { NREGS = sizeof regs / sizeof regs[0] };
+    for (size_t k = 0; k < sizeof kinds; k++)
+        for (int w64 = 0; w64 < 2; w64++)
+            for (int d = 0; d < NREGS; d++)
+                for (int a = 0; a < NREGS; a++)
+                    for (int c = 0; c < NREGS; c += (kinds[k] == ISA_ANDN || kinds[k] == ISA_BEXTR) ? 1 : NREGS)
+                        check_fast_site(kinds[k], w64, regs[d], regs[a], regs[c]);
+    printf("inline stubs: %d sites, %d runs match the real instructions\n", fast_cases, fast_checked);
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) {
         fprintf(stderr, "usage: isa-stub-test tests/data/isa_fixture.bin\n");
@@ -449,6 +588,7 @@ int main(int argc, char **argv) {
     test_site_of_stub();
     test_report_top_sites();
     test_relocated_next_changed();
+    test_fast_stubs();
     test_table_load_rejects(argv[1]);
     puts("isa-stub-test ok");
     return 0;

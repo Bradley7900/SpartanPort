@@ -221,6 +221,212 @@ static size_t emit_stub(unsigned char *code, const unsigned char *at, const IsaS
     return (size_t)(p - code);
 }
 
+/* ---- fast stubs (register forms) ----
+ * The generic stub saves 15 registers and the flags and calls isa_emulate: ~100 cycles a site. On a
+ * Sandy Bridge host the hot BMI1 sites run millions of times a second, so the register forms of
+ * blsr/blsi/blsmsk/andn/bextr/lzcnt/tzcnt (32 and 64 bit) get a stub that computes the result and the
+ * defined flags inline with base x86-64 instructions, saving only the scratch registers it uses.
+ * Memory forms, 16-bit widths, MOVBE and anything touching rsp keep the generic stub.
+ * SPARTAN_ISA_FAST=0 turns the fast stubs off. */
+
+enum { R_AX = 0, R_CX = 1, R_DX = 2, R_BX = 3, R_SP = 4 };
+
+static void emit_rex(unsigned char **p, int w64, int reg, int rm, int force) {
+    uint8_t rex = (uint8_t)(0x40 | (w64 ? 8 : 0) | (reg & 8 ? 4 : 0) | (rm & 8 ? 1 : 0));
+    if (rex != 0x40 || force) emit_u8(p, rex);
+}
+/* op r/m, reg (register direct): mov 89, and 21, sub 29, xor 31, test 85. */
+static void emit_rr(unsigned char **p, uint8_t op, int w64, int rm, int reg) {
+    emit_rex(p, w64, reg, rm, 0);
+    emit_u8(p, op);
+    emit_u8(p, (uint8_t)(0xc0 | (reg & 7) << 3 | (rm & 7)));
+}
+/* 0F xx reg, r/m: bsf BC, bsr BD. */
+static void emit_0f_rr(unsigned char **p, uint8_t op, int w64, int reg, int rm) {
+    emit_rex(p, w64, reg, rm, 0);
+    emit_u8(p, 0x0f);
+    emit_u8(p, op);
+    emit_u8(p, (uint8_t)(0xc0 | (reg & 7) << 3 | (rm & 7)));
+}
+/* group 83 /ext r/m, imm8 (add 0, sub 5, cmp 7, xor 6, and 4). */
+static void emit_imm8(unsigned char **p, uint8_t ext, int w64, int rm, int8_t imm) {
+    emit_rex(p, w64, 0, rm, 0);
+    emit_u8(p, 0x83);
+    emit_u8(p, (uint8_t)(0xc0 | ext << 3 | (rm & 7)));
+    emit_u8(p, (uint8_t)imm);
+}
+/* group F7 /ext r/m: not 2, neg 3. Group D3 /ext r/m, cl: shl 4, shr 5. */
+static void emit_grp(unsigned char **p, uint8_t op, uint8_t ext, int w64, int rm) {
+    emit_rex(p, w64, 0, rm, 0);
+    emit_u8(p, op);
+    emit_u8(p, (uint8_t)(0xc0 | ext << 3 | (rm & 7)));
+}
+static void emit_mov_imm32(unsigned char **p, int reg, uint32_t v) {   /* mov r32, imm32 (zero-extends) */
+    emit_rex(p, 0, 0, reg, 0);
+    emit_u8(p, (uint8_t)(0xb8 | (reg & 7)));
+    emit_u32(p, v);
+}
+static unsigned char *emit_jcc8(unsigned char **p, uint8_t cc) {   /* returns the rel8 byte to patch */
+    emit_u8(p, cc);
+    emit_u8(p, 0);
+    return *p - 1;
+}
+static void land8(unsigned char *rel, const unsigned char *target) { *rel = (uint8_t)(target - (rel + 1)); }
+enum { JZ = 0x74, JNZ = 0x75, JAE = 0x73, JMP8 = 0xeb };
+
+static int fast_kind(uint8_t kind) {
+    return kind == ISA_BLSR || kind == ISA_BLSI || kind == ISA_BLSMSK || kind == ISA_ANDN || kind == ISA_BEXTR ||
+           kind == ISA_LZCNT || kind == ISA_TZCNT;
+}
+static int fast_reg(uint8_t r) { return r <= 15 && r != R_SP; }
+
+static int isa_fast_enabled(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("SPARTAN_ISA_FAST");
+        on = !(v && v[0] == '0');
+        if (!on) fprintf(stderr, "ISA: fast stubs off (SPARTAN_ISA_FAST=0)\n");
+    }
+    return on;
+}
+
+int isa_site_fast(const IsaSite *s) {
+    if (!fast_kind(s->kind) || (s->width != 32 && s->width != 64) || s->mem_slot != ISA_MEM_NONE) return 0;
+    if (!fast_reg(s->dst) || !fast_reg(s->src1)) return 0;
+    if ((s->kind == ISA_ANDN || s->kind == ISA_BEXTR) && !fast_reg(s->src2)) return 0;
+    return 1;
+}
+
+/* A scratch register outside `used` (bit per register); rax/rdx/rbx/rsi/rdi/r8-r11 only, so [reg]
+ * needs no SIB or displacement. */
+static int pick_scratch(unsigned used) {
+    static const int order[] = {R_AX, R_DX, R_BX, 6, 7, 8, 9, 10, 11};
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; i++)
+        if (!(used >> order[i] & 1)) return order[i];
+    return -1;
+}
+
+static size_t emit_fast_stub(unsigned char *code, const unsigned char *at, const IsaSite *s, uint64_t *hit,
+                             unsigned char *image) {
+    static const uint8_t lea_rsp_down[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0xff, 0xff, 0xff};   /* lea rsp,[rsp-0x100] */
+    static const uint8_t lea_rsp_up[] = {0x48, 0x8d, 0xa4, 0x24, 0x00, 0x01, 0x00, 0x00};     /* lea rsp,[rsp+0x100] */
+    const int w = s->width == 64, bits = s->width, dst = s->dst, a = s->src1, b = s->src2;
+    unsigned used = 1u << R_SP | 1u << dst | 1u << a;
+    if (s->kind == ISA_ANDN || s->kind == ISA_BEXTR) used |= 1u << b;
+    if (s->kind == ISA_BEXTR) used |= 1u << R_CX;
+    const int t = pick_scratch(used);
+    const int u = s->kind == ISA_BEXTR ? pick_scratch(used | 1u << t) : -1;
+    if (t < 0 || (s->kind == ISA_BEXTR && u < 0)) return 0;
+    unsigned char *p = code, *j1, *j2, *j3, *j4;
+    /* red zone stays untouched; the saves sit below it */
+    emit_bytes(&p, lea_rsp_down, sizeof lea_rsp_down);
+    emit_mov_store(&p, t, 0);
+    if (u >= 0) emit_mov_store(&p, u, 8);
+    if (s->kind == ISA_BEXTR) emit_mov_store(&p, R_CX, 16);
+    /* hits[i]++ (clobbers flags; every path below sets the defined ones) */
+    emit_rex(&p, 1, 0, t, 0);
+    emit_u8(&p, (uint8_t)(0xb8 | (t & 7)));
+    emit_u64(&p, (uint64_t)(uintptr_t)hit);
+    emit_rex(&p, 1, 0, t, 0);
+    emit_u8(&p, 0xff);
+    emit_u8(&p, (uint8_t)(0x00 | (t & 7)));                                  /* inc qword [t] */
+    switch (s->kind) {
+    case ISA_BLSR:      /* src ? (src & (src-1)), CF 0 : 0, CF 1;  ZF SF of result, OF 0 */
+        emit_rr(&p, 0x89, w, t, a);
+        emit_rr(&p, 0x85, w, t, t);
+        j1 = emit_jcc8(&p, JZ);
+        emit_imm8(&p, 5, w, t, 1);
+        emit_rr(&p, 0x21, w, t, a);
+        j2 = emit_jcc8(&p, JMP8);
+        land8(j1, p);
+        emit_rr(&p, 0x31, w, t, t);
+        emit_u8(&p, 0xf9);                                                   /* stc */
+        land8(j2, p);
+        break;
+    case ISA_BLSI:      /* src & -src; CF = src != 0 */
+        emit_rr(&p, 0x89, w, t, a);
+        emit_grp(&p, 0xf7, 3, w, t);
+        emit_rr(&p, 0x21, w, t, a);
+        j1 = emit_jcc8(&p, JZ);
+        emit_u8(&p, 0xf9);
+        land8(j1, p);
+        break;
+    case ISA_BLSMSK:    /* src ^ (src-1); CF = src == 0; for src 0: 0 - 1 sets CF SF, clears ZF OF */
+        emit_rr(&p, 0x89, w, t, a);
+        emit_rr(&p, 0x85, w, t, t);
+        j1 = emit_jcc8(&p, JZ);
+        emit_imm8(&p, 5, w, t, 1);
+        emit_rr(&p, 0x31, w, t, a);
+        j2 = emit_jcc8(&p, JMP8);
+        land8(j1, p);
+        emit_imm8(&p, 5, w, t, 1);
+        land8(j2, p);
+        break;
+    case ISA_ANDN:      /* ~src1 & src2 */
+        emit_rr(&p, 0x89, w, t, a);
+        emit_grp(&p, 0xf7, 2, w, t);
+        emit_rr(&p, 0x21, w, t, b);
+        break;
+    case ISA_LZCNT:     /* src ? (bits-1) ^ bsr : bits, CF = src == 0, ZF = result == 0 */
+    case ISA_TZCNT:     /* src ? bsf : bits */
+        emit_0f_rr(&p, s->kind == ISA_LZCNT ? 0xbd : 0xbc, w, t, a);
+        j1 = emit_jcc8(&p, JZ);
+        if (s->kind == ISA_LZCNT) emit_imm8(&p, 6, w, t, (int8_t)(bits - 1));   /* xor: ZF, CF 0 */
+        else emit_rr(&p, 0x85, w, t, t);                                       /* test: ZF, CF 0 */
+        j2 = emit_jcc8(&p, JMP8);
+        land8(j1, p);
+        emit_mov_imm32(&p, t, (uint32_t)bits);
+        emit_rr(&p, 0x85, w, t, t);
+        emit_u8(&p, 0xf9);
+        land8(j2, p);
+        break;
+    case ISA_BEXTR: {   /* start = ctl[7:0], len = ctl[15:8]; (src >> start) & ((1 << len) - 1), 0 when start >= bits or len 0 */
+        emit_rr(&p, 0x89, w, t, a);                                          /* t = source */
+        emit_rr(&p, 0x89, w, u, b);                                          /* u = control */
+        emit_rr(&p, 0x89, 0, R_CX, u);                                       /* ecx = control */
+        emit_bytes(&p, (const uint8_t[]){0x0f, 0xb6, 0xc9}, 3);              /* movzx ecx, cl */
+        emit_imm8(&p, 7, 0, R_CX, (int8_t)bits);                             /* cmp ecx, bits */
+        j1 = emit_jcc8(&p, JAE);
+        emit_grp(&p, 0xd3, 5, w, t);                                         /* shr t, cl */
+        emit_rr(&p, 0x89, 0, R_CX, u);
+        emit_bytes(&p, (const uint8_t[]){0x0f, 0xb6, 0xcd}, 3);              /* movzx ecx, ch */
+        emit_rr(&p, 0x85, 0, R_CX, R_CX);
+        j2 = emit_jcc8(&p, JZ);
+        emit_imm8(&p, 7, 0, R_CX, (int8_t)bits);
+        j3 = emit_jcc8(&p, JAE);                                             /* len >= bits: shifted value already fits */
+        emit_mov_imm32(&p, u, 1);
+        emit_grp(&p, 0xd3, 4, 1, u);                                         /* shl u, cl (len < 64) */
+        emit_imm8(&p, 5, 1, u, 1);
+        emit_rr(&p, 0x21, 1, t, u);
+        land8(j3, p);
+        emit_rr(&p, 0x85, w, t, t);                                          /* ZF; CF OF 0 */
+        j4 = emit_jcc8(&p, JMP8);
+        land8(j1, p);
+        land8(j2, p);
+        emit_rr(&p, 0x31, w, t, t);
+        land8(j4, p);
+        break;
+    }
+    default:
+        return 0;
+    }
+    emit_rr(&p, 0x89, w, dst, t);                                            /* mov never touches flags */
+    emit_mov_load(&p, t, 0);
+    if (u >= 0) emit_mov_load(&p, u, 8);
+    if (s->kind == ISA_BEXTR && dst != R_CX) emit_mov_load(&p, R_CX, 16);
+    emit_bytes(&p, lea_rsp_up, sizeof lea_rsp_up);
+    const unsigned char *back = image + s->offset + s->length;
+    if (s->mode == ISA_MODE_JMP_RELOCATE) {
+        emit_bytes(&p, s->relocated, s->relocated_length);
+        back = image + s->offset + 4 + s->relocated_length;
+    }
+    int32_t rel;
+    if (!rel32_to(at + (p - code) + JMP_BYTES, back, &rel)) return 0;
+    emit_u8(&p, 0xe9);
+    emit_u32(&p, (uint32_t)rel);
+    return (size_t)(p - code);
+}
+
 /* Site bytes of spec 4.3. */
 static void patch_site(unsigned char *site, const IsaSite *s, int32_t rel) {
     if (s->mode == ISA_MODE_INT3) {
@@ -268,7 +474,10 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
         unsigned char code[2 * ISA_STUB_BYTES];
         int32_t rel;
         size_t size;
-        if (!rel32_to(site + JMP_BYTES, stub, &rel) || (size = emit_stub(code, stub, s, &t->hits[i], image)) == 0) {
+        size = 0;
+        const int fast = rel32_to(site + JMP_BYTES, stub, &rel) && isa_fast_enabled() && isa_site_fast(s) &&
+                         (size = emit_fast_stub(code, stub, s, &t->hits[i], image)) != 0;
+        if (!fast && (!rel32_to(site + JMP_BYTES, stub, &rel) || (size = emit_stub(code, stub, s, &t->hits[i], image)) == 0)) {
             fprintf(stderr, "ISA: site 0x%llx out of rel32 range\n", (unsigned long long)s->offset);
             report.skipped++;
             continue;
@@ -281,6 +490,7 @@ IsaReport isa_rewrite_apply(IsaTable *t, unsigned char *image, unsigned char *st
         }
         memcpy(stub, code, size);
         patch_site(site, s, rel);
+        if (fast) report.fast++;
         if (s->mode == ISA_MODE_JMP) report.jmp++;
         else report.relocated++;
         report.rewritten++;

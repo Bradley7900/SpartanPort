@@ -1482,6 +1482,7 @@ int main(int argc, char **argv) {
         if (isa_sets == 0xffffffffu) printf("ISA: forced rewrite of all %u sites (SPARTAN_ISA_REWRITE=1), %u skipped\n", r.rewritten, r.skipped);
         else printf("ISA: CPU lacks %s: %u sites rewritten (%u jmp, %u relocated, %u int3), %u skipped\n",
                     missing, r.rewritten, r.jmp, r.relocated, r.int3, r.skipped);
+        printf("ISA: %u sites use inline stubs, %u the generic one\n", r.fast, r.jmp + r.relocated - r.fast);
         protect(stubs, stub_area, 5);
     }
     runtime_set_report_hook(loader_report_hook);

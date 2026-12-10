@@ -17,7 +17,10 @@ typedef struct {
     unsigned char *image, *stubs;        /* set by isa_rewrite_apply */
 } IsaTable;
 /* rewritten = jmp + relocated + int3; skipped and unsupported_needed are outside it. */
-typedef struct { uint32_t rewritten, jmp, relocated, int3, skipped, unsupported_needed; } IsaReport;
+/* fast = jmp/relocated sites whose stub computes the result inline (register forms, isa_site_fast). */
+typedef struct { uint32_t rewritten, jmp, relocated, int3, skipped, unsupported_needed, fast; } IsaReport;
+/* 1 when the site gets an inline stub (no register spill, no call): BMI1/LZCNT register forms, 32/64 bit. */
+int isa_site_fast(const IsaSite *s);
 enum { ISA_STUB_BYTES = 256 };
 
 /* Parses a G3ISA1 file (spec 4.4). NULL and one stderr line ("ISA: <reason>") when invalid. */
