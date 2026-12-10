@@ -168,15 +168,15 @@ public:
     [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
     /// spartanport (stats): which IsUpToDate condition fails, first match wins:
-    /// 0 MaybeCpuDirty, 1 CpuDirty, 2 GpuDirty, 3 not registered, 4 aliased (otherwise clean),
+    /// 1 CpuDirty (with or without MaybeCpuDirty), 0 MaybeCpuDirty only, 2 GpuDirty, 3 not registered, 4 aliased (otherwise clean),
     /// 5 pending backing writes (any image), 6 tracked range differs, 7 only not touched in this
     /// GC period (gc_tick moves at every guest submit_done).
     [[nodiscard]] int StaleReason(ImageId image_id) const {
         const Image& image = slot_images[image_id];
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
-        if (flags & static_cast<u32>(ImageFlagBits::MaybeCpuDirty)) return 0;
         if (flags & static_cast<u32>(ImageFlagBits::CpuDirty)) return 1;
+        if (flags & static_cast<u32>(ImageFlagBits::MaybeCpuDirty)) return 0;
         if (flags & static_cast<u32>(ImageFlagBits::GpuDirty)) return 2;
         if (!(flags & static_cast<u32>(ImageFlagBits::Registered))) return 3;
         if (flags & static_cast<u32>(ImageFlagBits::Aliased)) return 4;
@@ -231,6 +231,13 @@ public:
         std::scoped_lock lock{mutex};
         ApplyBackingWrites();
         Image& image = slot_images[image_id];
+        {
+            const bool m = True(image.flags & ImageFlagBits::MaybeCpuDirty);
+            const bool c = True(image.flags & ImageFlagBits::CpuDirty);
+            const bool g = True(image.flags & ImageFlagBits::GpuDirty);
+            ++update_stats[c ? (m ? 1 : 2) : m ? 0 : g ? 3 : 4];
+            update_stats[5] += image.info.guest_samples > 1;
+        }
         if (image.polled) {
             PollImage(image);
         } else {
@@ -476,8 +483,17 @@ public:
         return out;
     }
 
+    /// spartanport (stats): locked UpdateImage entries by flags: maybe only, maybe+cpu, cpu,
+    /// gpu dirty, clean (track/touch only); [5] MSAA (RefreshImage skips those).
+    std::array<u64, 6> TakeUpdateStats() {
+        const auto out = update_stats;
+        update_stats = {};
+        return out;
+    }
+
 private:
     std::array<u64, 6> maybe_stats{};
+    std::array<u64, 6> update_stats{};
 
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);

@@ -287,7 +287,9 @@ private:
     };
     std::array<TextureSet, 32768> texture_sets{};
     u64 texture_set_hits = 0, texture_set_misses = 0;
-    std::array<u64, 8> texture_stale_why{}; ///< stale split (TextureCache::StaleReason)
+    std::array<u64, 8> texture_stale_why{};
+    std::array<u64, 2> set_refresh_stats{}; ///< SPARTAN_SET_REFRESH: current after refresh, not
+    std::array<u64, 8> set_refresh_left{};  ///< StaleReason of the ones still stale ///< stale split (TextureCache::StaleReason)
     std::array<u64, 6> texture_check_why{}; ///< image check: backing, rebind, target, stale, proxy, upscaler
     std::array<u64, 4> texture_set_why{}; ///< misses: other key, generation, image check, new
     /// Returns true when the stage's images were bound from the memo.

@@ -3058,6 +3058,29 @@ bool Rasterizer::BindTexturesFromSet(const Shader::Info& stage, const PreparedSt
         if (!entry.id) {
             continue;
         }
+        // spartanport (SPARTAN_SET_REFRESH=1, test): an image that is only stale is refreshed
+        // here, as the slow path's FindTexture would, and the memo stays usable when that
+        // leaves it current (same backing, so the memo's views are still its views).
+        static const bool set_refresh = [] {
+            const char* env = std::getenv("SPARTAN_SET_REFRESH");
+            const bool v = env && env[0] == '1';
+            if (v) {
+                std::printf("GPU: refreshing stale images inside the texture-set memo (SPARTAN_SET_REFRESH)\n");
+            }
+            return v;
+        }();
+        if (set_refresh) {
+            const auto& pre = texture_cache.GetImage(entry.id);
+            if (pre.backing == entry.backing && !pre.binding.needs_rebind &&
+                !pre.binding.is_target && !texture_cache.IsUpToDate(entry.id)) {
+                texture_cache.UpdateImage(entry.id);
+                const bool ok = texture_cache.IsUpToDate(entry.id);
+                ++set_refresh_stats[ok ? 0 : 1];
+                if (!ok) {
+                    ++set_refresh_left[texture_cache.StaleReason(entry.id)];
+                }
+            }
+        }
         const auto& image = texture_cache.GetImage(entry.id);
         // Proxy entries need a current proxy; native entries of a proxied image go through
         // BindTextures, which may sample the proxy instead.
@@ -3150,6 +3173,23 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     (unsigned long long)texture_stale_why[4], (unsigned long long)texture_stale_why[5],
                     (unsigned long long)texture_stale_why[6], (unsigned long long)texture_stale_why[7]);
         texture_stale_why = {};
+        if (set_refresh_stats[0] + set_refresh_stats[1]) {
+            const auto& l = set_refresh_left;
+            std::printf("  set refresh: current after %llu, still stale %llu (maybe %llu, cpu %llu, gpu %llu, "
+                        "unreg %llu, aliased %llu, backing writes %llu, tracking %llu, first use %llu)\n",
+                        (unsigned long long)set_refresh_stats[0], (unsigned long long)set_refresh_stats[1],
+                        (unsigned long long)l[0], (unsigned long long)l[1], (unsigned long long)l[2],
+                        (unsigned long long)l[3], (unsigned long long)l[4], (unsigned long long)l[5],
+                        (unsigned long long)l[6], (unsigned long long)l[7]);
+            set_refresh_stats = {};
+            set_refresh_left = {};
+        }
+        {
+            const auto u = texture_cache.TakeUpdateStats();
+            std::printf("  locked image updates: maybe only %llu, maybe+cpu %llu, cpu %llu, gpu %llu, clean %llu, msaa %llu\n",
+                        (unsigned long long)u[0], (unsigned long long)u[1], (unsigned long long)u[2],
+                        (unsigned long long)u[3], (unsigned long long)u[4], (unsigned long long)u[5]);
+        }
         {
             const auto m = texture_cache.TakeMaybeStats();
             std::printf("  maybe-dirty refreshes: changed %llu, unchanged %llu; polling skipped: size %llu, "
