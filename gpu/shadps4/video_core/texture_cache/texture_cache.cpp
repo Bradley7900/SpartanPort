@@ -681,7 +681,7 @@ void TextureCache::NoteMaybeDirtyResult(ImageId image_id, bool unchanged) {
     }
     // Only images inside one page reach MaybeCpuDirty. GPU-written and aliased images keep
     // the fault path: their contents also move without a CPU write.
-    if (image.info.guest_size > PageManager::PM_PAGE_SIZE ||
+    if (image.info.guest_size > TRACKER_BYTES_PER_PAGE ||
         True(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Aliased | ImageFlagBits::Dirty))) {
         return;
     }
