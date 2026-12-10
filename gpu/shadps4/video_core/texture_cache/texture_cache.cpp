@@ -1852,6 +1852,41 @@ void TextureCache::GarbageCollectImages() {
         visited = 0;
         gc_kept = gc_kept_bytes = 0;
     };
+    // spartanport: write-backs of one pass share ONE GPU wait. Each used to call
+    // scheduler.Finish() on its own: on a 2 GB card under constant pressure that drained the
+    // GPU ~78 times a second (GoW3: 390 waits / 363 ms per 5 s at texture_cache.cpp:448).
+    // The images keep protecting their pages until their data is written back, then are freed.
+    // SPARTAN_GC_BATCH=0: one wait per image, as before.
+    static const bool batch_writebacks = [] {
+        const char* env = std::getenv("SPARTAN_GC_BATCH");
+        const bool v = !(env && env[0] == '0');
+        std::printf("GPU: texture cache write-backs %s (SPARTAN_GC_BATCH)\n",
+                    v ? "batched, one GPU wait per pass" : "wait one by one");
+        return v;
+    }();
+    boost::container::small_vector<std::pair<ImageId, std::optional<PendingDownload>>, 32> batch;
+    u64 batched_bytes = 0;
+    const auto used = [&] { return total_used_memory - std::min(batched_bytes, total_used_memory); };
+    const auto flush = [&] {
+        if (batch.empty()) {
+            return;
+        }
+        scheduler.Finish();
+        for (auto& [id, download] : batch) {
+            if (download) {
+                download->staging.Invalidate();
+                Core::Memory::Instance()->TryWriteBacking(
+                    std::bit_cast<u8*>(download->guest_address), download->staging.mapped,
+                    download->size);
+                runtime.GetStagingPool().FreeDeferred(download->staging);
+            }
+        }
+        for (auto& [id, download] : batch) {
+            FreeImage(id);
+        }
+        batch.clear();
+        batched_bytes = 0;
+    };
     const auto clean_up = [&](ImageId image_id) {
         // spartanport: stop at the deletion budget or the visit limit.
         if (num_deletions == 0 || ++visited > 256) {
@@ -1868,7 +1903,7 @@ void TextureCache::GarbageCollectImages() {
         const bool gpu_contents_unresolved =
             True(image.flags & ImageFlagBits::GpuModified) && !download &&
             False(image.flags & ImageFlagBits::GpuDirty) &&
-            False(image.flags & ImageFlagBits::CpuDirty) && total_used_memory < critical_gc_memory;
+            False(image.flags & ImageFlagBits::CpuDirty) && used() < critical_gc_memory;
         if ((tiled && download) || gpu_contents_unresolved) {
             // This is a workaround for now. We can't handle non-linear image downloads.
             // spartanport: report kept tiled or unresolved images and move them behind evictable
@@ -1885,22 +1920,31 @@ void TextureCache::GarbageCollectImages() {
         }
         // spartanport: only actual evictions spend the deletion budget.
         --num_deletions;
-        if (download) {
-            // spartanport: synchronously, while the image still protects its pages. A deferred
-            // write-back landed after FreeImage had unprotected them, over whatever the game
-            // had meanwhile stored there (e.g. its heap after unloading an area).
-            DownloadImageMemory(image_id, true);
+        if (download && batch_writebacks) {
+            // Freed in flush(), after the shared wait and the write-back.
+            ResolveReadbacks(image.info.guest_address, image.info.guest_size, true,
+                             ReadbackSource::ImageDownload);
+            batch.emplace_back(image_id, RecordImageDownload(image_id));
+            batched_bytes += Common::AlignUp(image.info.guest_size, 1024);
             ++gc_downloads;
+        } else {
+            if (download) {
+                // spartanport: synchronously, while the image still protects its pages. A
+                // deferred write-back landed after FreeImage had unprotected them, over whatever
+                // the game had meanwhile stored there (e.g. its heap after unloading an area).
+                DownloadImageMemory(image_id, true);
+                ++gc_downloads;
+            }
+            FreeImage(image_id);
         }
         ++gc_evictions;
-        FreeImage(image_id);
-        if (total_used_memory < critical_gc_memory) {
+        if (used() < critical_gc_memory) {
             if (aggresive) {
                 num_deletions >>= 2;
                 aggresive = false;
                 return false;
             }
-            if (pressured && total_used_memory < pressure_gc_memory) {
+            if (pressured && used() < pressure_gc_memory) {
                 num_deletions >>= 1;
                 pressured = false;
             }
@@ -1911,11 +1955,13 @@ void TextureCache::GarbageCollectImages() {
     // Try to remove anything old enough and not high priority.
     configure(false);
     lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+    flush();
 
     if (total_used_memory >= critical_gc_memory) {
         // If we are still over the critical limit, run an aggressive GC
         configure(true);
         lru_cache.ForEachItemBelow(gc_tick - ticks_to_destroy, clean_up);
+        flush();
     }
     // spartanport: evictions under memory pressure, at most every 5 s (SPARTAN_FRAME_STATS or not).
     if (pressured || gc_downloads != 0) {
