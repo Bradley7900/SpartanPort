@@ -3143,10 +3143,12 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     (unsigned long long)texture_check_why[2], (unsigned long long)texture_check_why[3],
                     (unsigned long long)texture_check_why[4], (unsigned long long)texture_check_why[5]);
         texture_check_why = {};
-        std::printf("  stale images: dirty/aliased %llu, backing writes %llu, tracking %llu, "
-                    "first use since submit %llu\n",
+        std::printf("  stale images: maybe-cpu-dirty %llu, cpu-dirty %llu, gpu-dirty %llu, unregistered %llu, "
+                    "aliased %llu, backing writes %llu, tracking %llu, first use since submit %llu\n",
                     (unsigned long long)texture_stale_why[0], (unsigned long long)texture_stale_why[1],
-                    (unsigned long long)texture_stale_why[2], (unsigned long long)texture_stale_why[3]);
+                    (unsigned long long)texture_stale_why[2], (unsigned long long)texture_stale_why[3],
+                    (unsigned long long)texture_stale_why[4], (unsigned long long)texture_stale_why[5],
+                    (unsigned long long)texture_stale_why[6], (unsigned long long)texture_stale_why[7]);
         texture_stale_why = {};
         std::printf("  scene proxies sampled directly: %llu bindings\n",
                     static_cast<unsigned long long>(proxy_samples));
