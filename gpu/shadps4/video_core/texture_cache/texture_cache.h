@@ -191,10 +191,9 @@ public:
         const Image& image = slot_images[image_id];
         const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                               .load(std::memory_order_acquire);
-        constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
         constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
         constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-        return (flags & (Dirty | Registered | Aliased)) == Registered &&
+        return (flags & (DirtyMask(image) | Registered | Aliased)) == Registered &&
                !has_backing_writes.load(std::memory_order_acquire) &&
                (image.polled ? image.polled_tick == gc_tick
                              : image.track_addr == image.guest_begin &&
@@ -204,6 +203,22 @@ public:
 
     /// spartanport: SPARTAN_POLL_SMALL_IMAGES=1 (off by default).
     static bool PollSmallImages();
+
+    /// spartanport: dirty bits that keep an image off the fast paths. RefreshImage never uploads
+    /// a multisampled image (it returns before looking), so an MSAA image born Dirty stays Dirty
+    /// forever and every sample of it took the locked path and missed the texture-set memo
+    /// (~11k times a second in GoW3). Its dirty bits are ignored there; the flags themselves
+    /// stay as they were (SafeToDownload and the GC read them). SPARTAN_MSAA_FASTPATH=0: off.
+    static u32 DirtyMask(const Image& image) {
+        static const bool on = [] {
+            const char* env = std::getenv("SPARTAN_MSAA_FASTPATH");
+            const bool v = !(env && env[0] == '0');
+            std::printf("GPU: MSAA images on the update fast path: %s (SPARTAN_MSAA_FASTPATH)\n",
+                        v ? "on" : "off");
+            return v;
+        }();
+        return on && image.info.guest_samples > 1 ? 0u : static_cast<u32>(ImageFlagBits::Dirty);
+    }
 
     /// Updates image contents if it was modified by CPU.
     void UpdateImage(ImageId image_id) {
@@ -215,11 +230,10 @@ public:
             const Image& image = slot_images[image_id];
             const u32 flags = std::atomic_ref<u32>(const_cast<u32&>(reinterpret_cast<const u32&>(image.flags)))
                                   .load(std::memory_order_acquire);
-            constexpr u32 Dirty = static_cast<u32>(ImageFlagBits::Dirty);
             constexpr u32 Registered = static_cast<u32>(ImageFlagBits::Registered);
             // Images sharing memory with another take the locked path: SynchronizeAlias.
             constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
-            if ((flags & (Dirty | Registered | Aliased)) == Registered &&
+            if ((flags & (DirtyMask(image) | Registered | Aliased)) == Registered &&
                 !has_backing_writes.load(std::memory_order_acquire) &&
                 (image.polled ? image.polled_tick == gc_tick
                               : image.track_addr == image.guest_begin &&
