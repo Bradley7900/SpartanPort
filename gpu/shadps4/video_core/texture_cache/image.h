@@ -198,6 +198,7 @@ public:
     bool polled = false;
     u8 false_alarms = 0; ///< MaybeCpuDirty faults that found the contents unchanged, in a row
     u64 poll_hash{};
+    u64 polled_tick = ~0ULL; ///< gc tick of the last whole-image hash
 
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;
