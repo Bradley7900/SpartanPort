@@ -22,12 +22,17 @@ namespace {
 // Printed with the GPU profile every 5 s; "% core" = 100 means one core fully busy.
 void PrintThreadCpu() {
     static std::map<int, unsigned long long> last_ticks;
+    // schedstat field 2: ns the thread was runnable but waited for a core (CPU contention).
+    static std::map<int, unsigned long long> last_wait;
+    std::map<int, unsigned long long> wait_now;
+    // /proc/stat: whole machine, so other programs (browser, Discord) show up too.
+    static unsigned long long last_busy = 0, last_all = 0;
     static auto last_time = std::chrono::steady_clock::now();
     static const double hz = double(sysconf(_SC_CLK_TCK));
     const auto now = std::chrono::steady_clock::now();
     const double secs = std::chrono::duration<double>(now - last_time).count();
     last_time = now;
-    struct Row { double pct; int tid; std::string name; };
+    struct Row { double pct; int tid; std::string name; double wait; };
     std::vector<Row> rows;
     std::map<int, unsigned long long> ticks_now;
     double total = 0;
@@ -54,19 +59,57 @@ void PrintThreadCpu() {
         const unsigned long long before = it == last_ticks.end() ? ticks : it->second;
         const double pct = secs > 0 ? double(ticks - before) / hz / secs * 100.0 : 0;
         total += pct;
+        double wait = 0;
+        {
+            std::ifstream sched_file(base + "/schedstat");
+            unsigned long long run_ns = 0, wait_ns = 0;
+            if (sched_file >> run_ns >> wait_ns) {
+                wait_now[tid] = wait_ns;
+                const auto w = last_wait.find(tid);
+                if (w != last_wait.end() && secs > 0 && wait_ns >= w->second) {
+                    wait = double(wait_ns - w->second) / 1e9 / secs * 100.0;
+                }
+            }
+        }
         std::ifstream comm_file(base + "/comm");
         std::string name;
         std::getline(comm_file, name);
-        rows.push_back({pct, tid, name});
+        rows.push_back({pct, tid, name, wait});
     }
     closedir(dir);
     last_ticks.swap(ticks_now);
+    last_wait.swap(wait_now);
+    double machine = -1;
+    {
+        std::ifstream proc_stat("/proc/stat");
+        std::string cpu;
+        unsigned long long v[10] = {};
+        if (proc_stat >> cpu && cpu == "cpu") {
+            for (auto& x : v) proc_stat >> x;
+            // idle = idle + iowait; steal/guest are not counted as busy here.
+            const unsigned long long all = v[0] + v[1] + v[2] + v[3] + v[4] + v[5] + v[6];
+            const unsigned long long busy = all - v[3] - v[4];
+            if (last_all && all > last_all) {
+                machine = double(busy - last_busy) / double(all - last_all) *
+                          double(sysconf(_SC_NPROCESSORS_ONLN)) * 100.0;
+            }
+            last_all = all;
+            last_busy = busy;
+        }
+    }
     std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pct > b.pct; });
-    std::printf("Thread CPU: %.0f%% of one core in total over %.1f s, %zu threads\n", total, secs,
+    std::printf("Thread CPU: %.0f%% of one core in total over %.1f s, %zu threads", total, secs,
                 rows.size());
+    if (machine >= 0) {
+        std::printf("; whole machine %.0f%% of %ld cores (other programs %.0f%%)", machine,
+                    sysconf(_SC_NPROCESSORS_ONLN), std::max(0.0, machine - total));
+    }
+    std::printf("\n");
+    // "waited" = time the thread was ready to run but every core was taken.
     for (size_t i = 0; i < rows.size() && i < 12; ++i) {
         if (rows[i].pct < 1.0) break;
-        std::printf("  %5.1f%% core  %-16s tid %d\n", rows[i].pct, rows[i].name.c_str(), rows[i].tid);
+        std::printf("  %5.1f%% core  %-16s tid %d, waited for a core %.1f%%\n", rows[i].pct,
+                    rows[i].name.c_str(), rows[i].tid, rows[i].wait);
     }
 }
 #else
