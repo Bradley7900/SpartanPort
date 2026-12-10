@@ -1115,8 +1115,76 @@ bool Rasterizer::NullDrawSkipped(const GraphicsPipeline& pipeline) {
     return true;
 }
 
+// spartanport diagnostic (SPARTAN_DRAW_PHASES=1): where the command thread's time per draw goes.
+// TSC marks between fixed points of Draw/DrawRecord; every 5 s one line of us/draw per phase.
+// Compare the sum with "GPU thread X us/draw" in Frame stats: the rest is outside draws
+// (PM4 parsing, register packets, events, dispatches).
+namespace DrawPhases {
+enum : u32 { Select, Head, RenderState, Bind, Targets, Vertex, Motion, Descriptors, Dynamic, Tail, Count };
+constexpr const char* names[Count] = {"pipeline",    "frame-bookkeeping", "render-state",
+                                      "bind",        "targets",           "vertex/index",
+                                      "motion",      "descriptors",       "dynamic+pass",
+                                      "record+tail"};
+const bool on = [] {
+    const char* env = std::getenv("SPARTAN_DRAW_PHASES");
+    const bool v = env && env[0] == '1';
+    if (v) {
+        std::printf("GPU: draw phase timing on (SPARTAN_DRAW_PHASES)\n");
+    }
+    return v;
+}();
+u64 acc[Count]{};
+u64 draws = 0;
+u64 last = 0;
+u64 window_tsc = 0;
+std::chrono::steady_clock::time_point window_time{};
+inline void Start() {
+    last = __rdtsc();
+}
+inline void Mark(u32 phase) {
+    const u64 t = __rdtsc();
+    acc[phase] += t - last;
+    last = t;
+}
+void End() {
+    if ((++draws & 1023) != 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    const u64 tsc = __rdtsc();
+    if (window_tsc == 0) {
+        window_tsc = tsc;
+        window_time = now;
+        std::fill(std::begin(acc), std::end(acc), 0);
+        draws = 0;
+        return;
+    }
+    const double secs = std::chrono::duration<double>(now - window_time).count();
+    if (secs < 5.0) {
+        return;
+    }
+    const double us_per_tick = secs * 1e6 / double(tsc - window_tsc);
+    double sum = 0;
+    char line[640];
+    int at = std::snprintf(line, sizeof(line), "Draw phases: %.0f draws/s |", draws / secs);
+    for (u32 i = 0; i < Count; ++i) {
+        const double us = acc[i] * us_per_tick / double(draws);
+        sum += us;
+        at += std::snprintf(line + at, sizeof(line) - at, " %s %.2f", names[i], us);
+    }
+    std::printf("%s | sum %.2f us/draw\n", line, sum);
+    std::fill(std::begin(acc), std::end(acc), 0);
+    draws = 0;
+    window_tsc = tsc;
+    window_time = now;
+}
+} // namespace DrawPhases
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* prepared) {
     RENDERER_TRACE;
+    if (DrawPhases::on) {
+        DrawPhases::Start();
+    }
     SpartanStats::draws.fetch_add(1, std::memory_order_relaxed);
 
     // spartanport: with the draw pipeline this thread only selects the pipeline and hands the draw
@@ -1217,6 +1285,10 @@ void Rasterizer::DiagPassBoundary(bool force) {
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw* used_prepared,
                             bool is_indexed, u32 index_offset) {
+    const bool phases = DrawPhases::on && OnStageA();
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Select);
+    }
     if (DrawPipe::OnStageB()) {
         FrameCapture::Poll();
         scheduler.PopPendingOperations();
@@ -1274,6 +1346,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     motion_draw = pipeline->GetGraphicsKey().motion_vectors;
     motion_geometry = 0;
 
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Head);
+    }
     PrepareRenderState(pipeline);
     if (upscaler->Enabled() && pipeline->GetGraphicsKey().mrt_mask) {
         upscaler->OnGraphicsDraw(pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash,
@@ -1292,6 +1367,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // spartanport: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::RenderState);
+    }
     const bool bound = BindResources(pipeline);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
@@ -1299,7 +1377,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     if (!bound) {
         return;
     }
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Bind);
+    }
     const auto state = BeginRendering(pipeline);
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Targets);
+    }
 
     if (!inputs_resolved) {
         ResolveVertexBuffers(pipeline, draw_prepared);
@@ -1314,6 +1398,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     if (needs_barrier) {
         runtime.FlushBarriers();
+    }
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Vertex);
     }
 
     // spartanport: screen-space (clip disabled) draws into the upscaler's output-size images.
@@ -1403,7 +1490,13 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
             });
         }
     }
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Motion);
+    }
     pipeline->BindResources(set_writes, push_data);
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Descriptors);
+    }
     // spartanport: jitter geometry drawn with the scene depth, not full-screen passes (a shifted
     // full-screen quad leaves an edge column unwritten). God of War III's screen passes are a
     // triangle (3 indices) or a strip quad (4); its sky and sun glow are quads of 6 indices that
@@ -1429,6 +1522,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
         profiler->CountDraw(u64(regs.num_indices) * regs.num_instances.NumInstances());
     }
     scheduler.BeginRendering(state);
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Dynamic);
+    }
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -1473,6 +1569,10 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
 
     ResetBindings(false);
     scheduler.KickRecording();
+    if (phases) {
+        DrawPhases::Mark(DrawPhases::Tail);
+        DrawPhases::End();
+    }
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
