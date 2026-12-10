@@ -1081,8 +1081,7 @@ bool Rasterizer::NullDrawSkipped(const GraphicsPipeline& pipeline) {
         const char* env = std::getenv("SPARTAN_SKIP_NULL_DRAWS");
         const bool on = env && *env == '1';
         if (on) {
-            std::printf("GPU: skipping draws with no output (SPARTAN_SKIP_NULL_DRAWS)
-");
+            std::printf("GPU: skipping draws with no output (SPARTAN_SKIP_NULL_DRAWS)\n");
         }
         return on;
     }();
@@ -1108,8 +1107,7 @@ bool Rasterizer::NullDrawSkipped(const GraphicsPipeline& pipeline) {
     static std::atomic<u64> skipped{0};
     const u64 n = skipped.fetch_add(1, std::memory_order_relaxed) + 1;
     if (std::has_single_bit(n)) {
-        std::printf("GPU: no-output draws skipped: %llu (vs %016llx)
-",
+        std::printf("GPU: no-output draws skipped: %llu (vs %016llx)\n",
                     static_cast<unsigned long long>(n),
                     static_cast<unsigned long long>(
                         pipeline.GetStage(Shader::SwStage::Vertex).pgm_hash));
@@ -3146,8 +3144,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     (unsigned long long)texture_check_why[4], (unsigned long long)texture_check_why[5]);
         texture_check_why = {};
         std::printf("  stale images: dirty/aliased %llu, backing writes %llu, tracking %llu, "
-                    "first use since submit %llu
-",
+                    "first use since submit %llu\n",
                     (unsigned long long)texture_stale_why[0], (unsigned long long)texture_stale_why[1],
                     (unsigned long long)texture_stale_why[2], (unsigned long long)texture_stale_why[3]);
         texture_stale_why = {};
