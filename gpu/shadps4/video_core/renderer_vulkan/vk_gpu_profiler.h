@@ -39,6 +39,14 @@ public:
         WriteTimestamp(key);
     }
 
+    /// spartanport: counts a draw (and its vertices) against the open segment's label, so the
+    /// report shows what a pass holds. CPU side only, no timestamps.
+    void CountDraw(u64 vertices) {
+        auto& c = draw_counts[current];
+        ++c.draws;
+        c.vertices += vertices;
+    }
+
     /// The label of the open segment, for Resume after a nested segment (transfers).
     [[nodiscard]] u64 Current() const noexcept {
         return current;
@@ -82,6 +90,12 @@ private:
         u64 segments = 0;
     };
     std::unordered_map<u64, Total> totals;
+    struct DrawCount {
+        u64 draws = 0;
+        u64 vertices = 0;
+    };
+    std::unordered_map<u64, DrawCount> draw_counts;
+    u64 cpu_frames = 0; ///< frames recorded (draw_counts), paused ones included
     u64 frames = 0;
     u64 current = 0;
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();

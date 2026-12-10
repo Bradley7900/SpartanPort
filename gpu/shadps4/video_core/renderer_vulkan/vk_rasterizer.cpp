@@ -1425,6 +1425,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->CountDraw(u64(regs.num_indices) * regs.num_instances.NumInstances());
+    }
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);

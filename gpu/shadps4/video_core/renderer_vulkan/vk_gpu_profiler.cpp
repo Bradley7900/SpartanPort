@@ -115,6 +115,7 @@ void GpuProfiler::WriteTimestamp(u64 key) {
 }
 
 void GpuProfiler::BeginFrame() {
+    ++cpu_frames;
     // Close the frame: one more timestamp without a label.
     if (!paused && used[slice] > 0 && used[slice] < SliceQueries) {
         scheduler.EndRendering();
@@ -185,10 +186,16 @@ void GpuProfiler::Print() {
         const auto& [key, total] = sorted[i];
         // Keep the FG breakdown even when its small stages are outside the top passes.
         if (i >= 30 && !described[key].starts_with("FG ")) continue;
-        std::printf("  %6.3f ms/frame %5.1f/frame  %s\n", total.ms / frames,
-                    double(total.segments) / frames, described[key].c_str());
+        const auto dc = draw_counts.find(key);
+        const double cf = double(std::max<u64>(cpu_frames, 1));
+        std::printf("  %6.3f ms/frame %5.1f/frame  %s  | draws %.1f/frame, %.1fk verts/frame\n",
+                    total.ms / frames, double(total.segments) / frames, described[key].c_str(),
+                    dc != draw_counts.end() ? double(dc->second.draws) / cf : 0.0,
+                    dc != draw_counts.end() ? double(dc->second.vertices) / cf / 1000.0 : 0.0);
     }
     totals.clear();
+    draw_counts.clear();
+    cpu_frames = 0;
     frames = 0;
 }
 
