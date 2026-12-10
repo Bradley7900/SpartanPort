@@ -3150,6 +3150,13 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                     (unsigned long long)texture_stale_why[4], (unsigned long long)texture_stale_why[5],
                     (unsigned long long)texture_stale_why[6], (unsigned long long)texture_stale_why[7]);
         texture_stale_why = {};
+        {
+            const auto m = texture_cache.TakeMaybeStats();
+            std::printf("  maybe-dirty refreshes: changed %llu, unchanged %llu; polling skipped: size %llu, "
+                        "gpu-modified %llu, aliased/dirty %llu; polled %llu\n",
+                        (unsigned long long)m[0], (unsigned long long)m[1], (unsigned long long)m[2],
+                        (unsigned long long)m[3], (unsigned long long)m[4], (unsigned long long)m[5]);
+        }
         std::printf("  scene proxies sampled directly: %llu bindings\n",
                     static_cast<unsigned long long>(proxy_samples));
         proxy_samples = 0;

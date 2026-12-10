@@ -673,18 +673,29 @@ void TextureCache::PollImage(Image& image) {
 void TextureCache::NoteMaybeDirtyResult(ImageId image_id, bool unchanged) {
     Image& image = slot_images[image_id];
     if (!unchanged || image.info.guest_samples > 1) {
+        ++maybe_stats[0];
         image.false_alarms = 0;
         return;
     }
+    ++maybe_stats[1];
     if (image.polled || !PollSmallImages() || ++image.false_alarms < 3) {
         return;
     }
     // Only images inside one page reach MaybeCpuDirty. GPU-written and aliased images keep
     // the fault path: their contents also move without a CPU write.
-    if (image.info.guest_size > TRACKER_BYTES_PER_PAGE ||
-        True(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Aliased | ImageFlagBits::Dirty))) {
+    if (image.info.guest_size > TRACKER_BYTES_PER_PAGE) {
+        ++maybe_stats[2];
         return;
     }
+    if (True(image.flags & ImageFlagBits::GpuModified)) {
+        ++maybe_stats[3];
+        return;
+    }
+    if (True(image.flags & (ImageFlagBits::Aliased | ImageFlagBits::Dirty))) {
+        ++maybe_stats[4];
+        return;
+    }
+    ++maybe_stats[5];
     image.polled = true;
     image.polled_tick = gc_tick;
     image.poll_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),

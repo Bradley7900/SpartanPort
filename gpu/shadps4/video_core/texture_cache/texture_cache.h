@@ -467,6 +467,18 @@ private:
     /// three times in a row turn a sub-page image into a polled one (untracked).
     void NoteMaybeDirtyResult(ImageId image_id, bool unchanged);
 
+public:
+    /// spartanport (stats): MaybeCpuDirty refreshes: changed, unchanged, then (polling on, after
+    /// three unchanged) skipped as too big, GPU-modified, aliased/dirty, and turned polled.
+    std::array<u64, 6> TakeMaybeStats() {
+        const auto out = maybe_stats; // stats only: a racing increment may be lost
+        maybe_stats = {};
+        return out;
+    }
+
+private:
+    std::array<u64, 6> maybe_stats{};
+
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);
 
