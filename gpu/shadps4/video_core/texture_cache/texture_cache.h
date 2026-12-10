@@ -181,6 +181,7 @@ public:
         if (!(flags & static_cast<u32>(ImageFlagBits::Registered))) return 3;
         if (flags & static_cast<u32>(ImageFlagBits::Aliased)) return 4;
         if (has_backing_writes.load(std::memory_order_acquire)) return 5;
+        if (image.polled) return image.polled_tick != gc_tick ? 7 : 6;
         if (image.track_addr != image.guest_begin || image.track_addr_end != image.guest_end) return 6;
         return 7;
     }
@@ -195,9 +196,14 @@ public:
         constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
         return (flags & (Dirty | Registered | Aliased)) == Registered &&
                !has_backing_writes.load(std::memory_order_acquire) &&
-               image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
+               (image.polled ? image.polled_tick == gc_tick
+                             : image.track_addr == image.guest_begin &&
+                                   image.track_addr_end == image.guest_end) &&
                image.lru_touched_tick == gc_tick;
     }
+
+    /// spartanport: SPARTAN_POLL_SMALL_IMAGES=1 (off by default).
+    static bool PollSmallImages();
 
     /// Updates image contents if it was modified by CPU.
     void UpdateImage(ImageId image_id) {
@@ -215,7 +221,9 @@ public:
             constexpr u32 Aliased = static_cast<u32>(ImageFlagBits::Aliased);
             if ((flags & (Dirty | Registered | Aliased)) == Registered &&
                 !has_backing_writes.load(std::memory_order_acquire) &&
-                image.track_addr == image.guest_begin && image.track_addr_end == image.guest_end &&
+                (image.polled ? image.polled_tick == gc_tick
+                              : image.track_addr == image.guest_begin &&
+                                    image.track_addr_end == image.guest_end) &&
                 image.lru_touched_tick == gc_tick) {
                 return;
             }
@@ -223,9 +231,19 @@ public:
         std::scoped_lock lock{mutex};
         ApplyBackingWrites();
         Image& image = slot_images[image_id];
-        TrackImage(image_id);
+        if (image.polled) {
+            PollImage(image);
+        } else {
+            TrackImage(image_id);
+        }
         TouchImage(image);
+        const bool maybe_only = True(image.flags & ImageFlagBits::MaybeCpuDirty) &&
+                                False(image.flags & ImageFlagBits::CpuDirty);
+        const u64 hash_before = image.hash;
         RefreshImage(image);
+        if (maybe_only) {
+            NoteMaybeDirtyResult(image_id, image.hash == hash_before);
+        }
         SynchronizeAlias(image_id);
     }
 
@@ -441,6 +459,13 @@ private:
     void UntrackImageTail(ImageId image_id);
 
     void MarkAsMaybeDirty(ImageId image_id, Image& image);
+
+    /// spartanport (SPARTAN_POLL_SMALL_IMAGES): hashes a polled image whole once per GC period;
+    /// a change marks it CPU dirty.
+    void PollImage(Image& image);
+    /// spartanport: after RefreshImage handled a MaybeCpuDirty-only image; unchanged contents
+    /// three times in a row turn a sub-page image into a polled one (untracked).
+    void NoteMaybeDirtyResult(ImageId image_id, bool unchanged);
 
     /// Removes the image and any views/surface metas that reference it.
     void DeleteImage(ImageId image_id);

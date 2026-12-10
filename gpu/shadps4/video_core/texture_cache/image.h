@@ -193,6 +193,11 @@ public:
     boost::container::static_vector<u64, 16> mip_hashes{};
     u64 lru_id{};
     u64 hash{};
+    /// spartanport (SPARTAN_POLL_SMALL_IMAGES): a sub-page image whose page the guest keeps
+    /// writing around it is left unprotected and hashed whole once per GC period instead.
+    bool polled = false;
+    u8 false_alarms = 0; ///< MaybeCpuDirty faults that found the contents unchanged, in a row
+    u64 poll_hash{};
 
 private:
     static Common::IncrementalIdProvider<u64> global_image_uid;

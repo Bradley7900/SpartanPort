@@ -640,6 +640,63 @@ void TextureCache::MarkAsMaybeDirty(ImageId image_id, Image& image) {
     UntrackImage(image_id);
 }
 
+bool TextureCache::PollSmallImages() {
+    static const bool on = [] {
+        const char* env = std::getenv("SPARTAN_POLL_SMALL_IMAGES");
+        const bool v = env && env[0] == '1';
+        if (v) {
+            std::printf("GPU: polling sub-page images instead of page faults (SPARTAN_POLL_SMALL_IMAGES)\n");
+        }
+        return v;
+    }();
+    return on;
+}
+
+void TextureCache::PollImage(Image& image) {
+    if (image.polled_tick == gc_tick) {
+        return;
+    }
+    image.polled_tick = gc_tick;
+    const u64 hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                                 image.info.guest_size);
+    if (hash != image.poll_hash) {
+        image.poll_hash = hash;
+        image.flags |= ImageFlagBits::CpuDirty;
+        static std::atomic<u64> changes{0};
+        const u64 n = changes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (std::has_single_bit(n)) {
+            std::printf("GPU: polled image changed: %llu\n", static_cast<unsigned long long>(n));
+        }
+    }
+}
+
+void TextureCache::NoteMaybeDirtyResult(ImageId image_id, bool unchanged) {
+    Image& image = slot_images[image_id];
+    if (!unchanged || image.info.guest_samples > 1) {
+        image.false_alarms = 0;
+        return;
+    }
+    if (image.polled || !PollSmallImages() || ++image.false_alarms < 3) {
+        return;
+    }
+    // Only images inside one page reach MaybeCpuDirty. GPU-written and aliased images keep
+    // the fault path: their contents also move without a CPU write.
+    if (image.info.guest_size > PageManager::PM_PAGE_SIZE ||
+        True(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Aliased | ImageFlagBits::Dirty))) {
+        return;
+    }
+    image.polled = true;
+    image.polled_tick = gc_tick;
+    image.poll_hash = XXH3_64bits(std::bit_cast<const u8*>(image.info.guest_address),
+                                  image.info.guest_size);
+    UntrackImage(image_id);
+    static std::atomic<u64> polled{0};
+    const u64 n = polled.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (std::has_single_bit(n)) {
+        std::printf("GPU: sub-page images now polled: %llu\n", static_cast<unsigned long long>(n));
+    }
+}
+
 void TextureCache::InvalidateMemory(VAddr addr, size_t size) {
     std::scoped_lock lock{mutex};
     const auto pages_start = PageManager::GetPageAddr(addr);
