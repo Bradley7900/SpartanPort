@@ -287,6 +287,63 @@ bool PipelinedOpcode(PM4ItOpcode opcode) {
 } // namespace
 
 namespace {
+// spartanport: how much occlusion predication the game asks for (SET_PREDICATION is ignored and
+// every occlusion query reads as visible, so each predicated draw runs). Counted on the GpuComm
+// thread; one line every 5 s once the game has used predication.
+struct PredicationStats {
+    bool active = false;
+    u64 sets = 0, clears = 0, zpass_sets = 0, other_ops = 0, hint_wait = 0, draws = 0,
+        predicated_draws = 0, zpass_dumps = 0;
+    u64 last_addr = 0, addr_changes = 0;
+    std::chrono::steady_clock::time_point last_print = std::chrono::steady_clock::now();
+};
+PredicationStats g_pred;
+
+void PredicationDraw() {
+    ++g_pred.draws;
+    g_pred.predicated_draws += g_pred.active;
+}
+
+void PredicationPacket(const u32* header) {
+    const u32 lo = header[1], hi = header[2];
+    const u32 op = (hi >> 16) & 7;
+    if (op == 0) {
+        ++g_pred.clears;
+        g_pred.active = false;
+    } else {
+        ++g_pred.sets;
+        g_pred.active = true;
+        g_pred.zpass_sets += op == 1;
+        g_pred.other_ops += op != 1;
+        g_pred.hint_wait += ((hi >> 12) & 1) == 0;
+        const u64 addr = (u64(hi & 0xff) << 32) | lo;
+        g_pred.addr_changes += addr != g_pred.last_addr;
+        g_pred.last_addr = addr;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - g_pred.last_print < std::chrono::seconds(5)) {
+        return;
+    }
+    const double secs = std::chrono::duration<double>(now - g_pred.last_print).count();
+    g_pred.last_print = now;
+    const double frames = secs; // per second; fps is on the Frame stats line
+    std::printf("Predication per s: %.0f draws, %.0f of them predicated (%.0f%%); %.0f sets "
+                "(%.0f zpass, %.0f other op, %.0f wait hint, %.0f new query addresses), %.0f clears, "
+                "%.0f occlusion dumps (all read as visible)\n",
+                g_pred.draws / frames, g_pred.predicated_draws / frames,
+                g_pred.draws ? 100.0 * g_pred.predicated_draws / g_pred.draws : 0.0,
+                g_pred.sets / frames, g_pred.zpass_sets / frames, g_pred.other_ops / frames,
+                g_pred.hint_wait / frames, g_pred.addr_changes / frames, g_pred.clears / frames,
+                g_pred.zpass_dumps / frames);
+    const bool active = g_pred.active;
+    const u64 last = g_pred.last_addr;
+    const auto print = g_pred.last_print;
+    g_pred = {};
+    g_pred.active = active;
+    g_pred.last_addr = last;
+    g_pred.last_print = print;
+}
+
 void SignalEop(const PM4CmdEventWriteEop& eop) {
     eop.SignalFence(
         [](void* address, u64 data, u32 num_bytes) {
@@ -1070,6 +1127,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 static std::once_flag predication_logged;
                 std::call_once(predication_logged,
                                [] { LOG_WARNING(Render, "Unimplemented IT_SET_PREDICATION"); });
+                PredicationPacket(header);
                 break;
             }
             case PM4ItOpcode::IndexType: {
@@ -1083,6 +1141,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                PredicationDraw();
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(true, 0, prepared); });
@@ -1098,6 +1157,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                PredicationDraw();
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
@@ -1113,6 +1173,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                PredicationDraw();
                 const auto* prepared = draw_prep ? draw_prep->NextDraw() : nullptr;
                 rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(false, 0, prepared); });
@@ -1278,6 +1339,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     // registers: ApplyGraphicsRegisterPacket
                 } else if (event->event_index.Value() == EventIndex::ZpassDone) {
                     if (event->event_type.Value() == EventType::PixelPipeStatDump) {
+                        ++g_pred.zpass_dumps;
                         static constexpr u64 OcclusionCounterValidMask = 0x8000000000000000ULL;
                         static constexpr u64 OcclusionCounterStep = 0x2FFFFFFULL;
                         u64* results = event->Address<u64*>();
